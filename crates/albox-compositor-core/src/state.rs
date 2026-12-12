@@ -3,14 +3,17 @@ use std::sync::Arc;
 
 use smithay::input::SeatState;
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
+use smithay::reexports::wayland_server::backend::ClientId;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{DisplayHandle, ListeningSocket};
-use smithay::utils::Transform;
+use smithay::utils::{IsAlive, Serial, Transform, SERIAL_COUNTER};
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shm::ShmState;
 
 use crate::input::AlboxSeat;
+use crate::shell::{CompositorShell, LauncherIdentity};
 
 pub struct RuntimeDir {
     path: PathBuf,
@@ -113,11 +116,15 @@ pub struct AlboxState {
     pub seat_state: SeatState<Self>,
     pub output: Output,
     pub seat: AlboxSeat,
+    pub shell: CompositorShell,
     pub shared: SharedState,
     pub events: Vec<String>,
-    pub mapped: Vec<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+    pub mapped: Vec<WlSurface>,
     pub sample_pixel: Option<[u8; 4]>,
     pub frame_time: u32,
+    pub launcher_focus_serial: Option<Serial>,
+    pub disconnects: Arc<std::sync::Mutex<Vec<ClientId>>>,
+    pub kiosk_mode: bool,
 }
 
 impl AlboxState {
@@ -141,7 +148,12 @@ impl AlboxState {
             size: (640, 360).into(),
             refresh: 60_000,
         };
-        output.change_current_state(Some(mode), Some(Transform::Normal), Some(Scale::Integer(1)), None);
+        output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            Some(Scale::Integer(1)),
+            None,
+        );
         output.set_preferred(mode);
         let _global = output.create_global::<Self>(dh);
 
@@ -153,16 +165,116 @@ impl AlboxState {
             seat_state,
             output,
             seat,
+            shell: CompositorShell::new(),
             shared,
             events: Vec::new(),
             mapped: Vec::new(),
             sample_pixel: None,
             frame_time: 0,
+            launcher_focus_serial: None,
+            disconnects: Arc::new(std::sync::Mutex::new(Vec::new())),
+            kiosk_mode: false,
         }
     }
 
-    pub fn mapped_surfaces(&self) -> Vec<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface> {
-        self.mapped.clone()
+    pub fn client_state(&self) -> crate::protocols::ClientState {
+        crate::protocols::ClientState {
+            disconnects: self.disconnects.clone(),
+            ..Default::default()
+        }
+    }
+
+    pub fn drain_disconnects(&mut self) {
+        let ids = std::mem::take(&mut *self.disconnects.lock().unwrap());
+        for id in ids {
+            if self
+                .shell
+                .trusted_identity()
+                .map(|identity| identity.matches_client(&id))
+                .unwrap_or(false)
+            {
+                self.clear_launcher();
+            }
+        }
+    }
+
+    pub fn trust_launcher(&mut self, id: ClientId) {
+        self.kiosk_mode = true;
+        self.shell
+            .trust_launcher(LauncherIdentity::from_client_id(id));
+        self.configure_launcher();
+        self.shared.record("launcher_trusted");
+    }
+
+    pub fn clear_launcher(&mut self) {
+        self.shell.clear_launcher();
+        self.clear_keyboard_focus();
+        self.shared.record("launcher_cleared");
+    }
+
+    pub fn is_kiosk(&self) -> bool {
+        self.kiosk_mode
+    }
+
+    pub fn register_toplevel(
+        &mut self,
+        toplevel: &smithay::wayland::shell::xdg::ToplevelSurface,
+    ) -> bool {
+        let trusted = self.shell.register_toplevel(toplevel);
+        if trusted {
+            self.configure_launcher();
+        }
+        trusted
+    }
+
+    pub fn unregister_surface(&mut self, surface: &WlSurface) {
+        self.shell.unregister_surface(surface);
+        if self.seat.keyboard().current_focus().as_ref() == Some(surface) {
+            self.clear_keyboard_focus();
+        }
+    }
+
+    pub fn configure_launcher(&mut self) {
+        let toplevels = self.xdg_shell_state.toplevel_surfaces();
+        if let Some(toplevel) = self.shell.configured_toplevel(&toplevels) {
+            self.shell.configure_toplevel(&toplevel, None);
+        }
+    }
+
+    pub fn sync_launcher_focus(&mut self) {
+        self.clear_keyboard_focus();
+        self.configure_launcher();
+        let toplevels = self.xdg_shell_state.toplevel_surfaces();
+        if let Some(toplevel) = self.shell.configured_toplevel(&toplevels) {
+            let surface = toplevel.wl_surface().clone();
+            let serial = SERIAL_COUNTER.next_serial();
+            self.seat.keyboard().set_focus(self, Some(surface), serial);
+            self.launcher_focus_serial = Some(serial);
+            self.shared.record("launcher_focus");
+            self.events.push("launcher_focus".into());
+        }
+    }
+
+    pub fn clear_keyboard_focus(&mut self) {
+        let serial = SERIAL_COUNTER.next_serial();
+        self.seat.keyboard().set_focus(self, None, serial);
+        self.launcher_focus_serial = None;
+    }
+
+    pub fn keyboard_focus_is_launcher(&self) -> bool {
+        let focus = self.seat.keyboard().current_focus();
+        focus
+            .as_ref()
+            .map(|surface| surface.alive() && self.shell.is_launcher_surface(surface))
+            .unwrap_or(false)
+    }
+
+    pub fn mapped_surfaces(&self) -> Vec<WlSurface> {
+        if self.kiosk_mode {
+            self.shell.launcher_surfaces()
+        } else {
+            self.mapped.clone()
+        }
     }
 
     pub fn tick(&mut self) -> usize {
@@ -180,9 +292,7 @@ impl AlboxState {
     }
 }
 
-pub fn sample_surface_pixel(
-    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
-) -> Option<[u8; 4]> {
+pub fn sample_surface_pixel(surface: &WlSurface) -> Option<[u8; 4]> {
     smithay::wayland::compositor::with_states(surface, |states| {
         let mut attributes = states
             .cached_state
@@ -198,7 +308,8 @@ pub fn sample_surface_pixel(
             if x >= data.width || y >= data.height {
                 return None;
             }
-            let offset = data.offset as isize + (y as isize) * (data.stride as isize) + (x as isize) * 4;
+            let offset =
+                data.offset as isize + (y as isize) * (data.stride as isize) + (x as isize) * 4;
             if offset < 0 {
                 return None;
             }

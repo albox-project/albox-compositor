@@ -3,7 +3,10 @@ pub mod protocols;
 pub mod shell;
 pub mod state;
 
-pub use input::AlboxSeat;
+pub use input::{
+    dispatch_evdev_key, is_routed_key, keysym_for_evdev_key, AlboxSeat, EVDEV_BACK, EVDEV_DOWN,
+    EVDEV_ENTER, EVDEV_HOME, EVDEV_LEFT, EVDEV_MENU, EVDEV_RIGHT, EVDEV_UP,
+};
 pub use protocols::{send_frames_surface_tree, ClientState};
-pub use shell::CompositorShell;
+pub use shell::{CompositorShell, LauncherIdentity};
 pub use state::{AlboxState, RuntimeDir, SharedState};

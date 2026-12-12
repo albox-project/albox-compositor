@@ -1,0 +1,533 @@
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use albox_compositor_core::{
+    dispatch_evdev_key, AlboxState, ClientState as ServerClientState, RuntimeDir, SharedState,
+    EVDEV_BACK, EVDEV_DOWN, EVDEV_ENTER, EVDEV_HOME, EVDEV_LEFT, EVDEV_MENU, EVDEV_RIGHT, EVDEV_UP,
+};
+use smithay::backend::input::KeyState;
+use smithay::reexports::wayland_server::{Display, ListeningSocket, Resource};
+use wayland_client::protocol::wl_callback::WlCallback;
+use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::protocol::wl_keyboard::WlKeyboard;
+use wayland_client::protocol::wl_registry::WlRegistry;
+use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::protocol::wl_shm::WlShm;
+use wayland_client::protocol::wl_shm_pool::WlShmPool;
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
+use wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface;
+use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
+use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
+
+#[derive(Default, Debug)]
+struct Observed {
+    configured: bool,
+    ack_serial: Option<u32>,
+    frame_done: bool,
+    enter: usize,
+    leave: usize,
+    keys: Vec<(u32, u32, u32)>,
+}
+
+#[derive(Default)]
+struct ClientData {
+    observed: Arc<Mutex<Observed>>,
+    compositor: Option<WlCompositor>,
+    shm: Option<WlShm>,
+    wm_base: Option<XdgWmBase>,
+    seat: Option<WlSeat>,
+    keyboard: Option<WlKeyboard>,
+}
+
+impl Dispatch<WlRegistry, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wayland_client::protocol::wl_registry::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wayland_client::protocol::wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()))
+                }
+                "wl_shm" => state.shm = Some(registry.bind(name, version.min(2), qh, ())),
+                "xdg_wm_base" => state.wm_base = Some(registry.bind(name, version.min(3), qh, ())),
+                "wl_seat" => state.seat = Some(registry.bind(name, version.min(7), qh, ())),
+                _ => {}
+            }
+        }
+    }
+}
+
+macro_rules! noop_dispatch {
+    ($ty:ty) => {
+        impl Dispatch<$ty, ()> for ClientData {
+            fn event(
+                _state: &mut Self,
+                _proxy: &$ty,
+                _event: <$ty as wayland_client::Proxy>::Event,
+                _data: &(),
+                _conn: &Connection,
+                _qh: &QueueHandle<Self>,
+            ) {
+            }
+        }
+    };
+}
+
+noop_dispatch!(WlCompositor);
+noop_dispatch!(WlShm);
+noop_dispatch!(WlShmPool);
+noop_dispatch!(wayland_client::protocol::wl_buffer::WlBuffer);
+noop_dispatch!(wayland_client::protocol::wl_surface::WlSurface);
+noop_dispatch!(XdgToplevel);
+
+impl Dispatch<WlCallback, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _callback: &WlCallback,
+        _event: wayland_client::protocol::wl_callback::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        state.observed.lock().unwrap().frame_done = true;
+    }
+}
+
+impl Dispatch<WlSeat, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        seat: &WlSeat,
+        event: wayland_client::protocol::wl_seat::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wayland_client::protocol::wl_seat::Event::Capabilities { .. } = event {
+            if state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<WlKeyboard, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _keyboard: &WlKeyboard,
+        event: wayland_client::protocol::wl_keyboard::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        use wayland_client::protocol::wl_keyboard::Event;
+        let mut observed = state.observed.lock().unwrap();
+        match event {
+            Event::Enter { .. } => observed.enter += 1,
+            Event::Leave { .. } => observed.leave += 1,
+            Event::Key {
+                key, state, time, ..
+            } => {
+                let pressed = match state {
+                    wayland_client::WEnum::Value(
+                        wayland_client::protocol::wl_keyboard::KeyState::Pressed,
+                    ) => 1,
+                    _ => 0,
+                };
+                observed.keys.push((key, pressed, time));
+            }
+            Event::Keymap { .. } | Event::Modifiers { .. } | Event::RepeatInfo { .. } => {}
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<XdgWmBase, ()> for ClientData {
+    fn event(
+        _state: &mut Self,
+        wm_base: &XdgWmBase,
+        event: wayland_protocols::xdg::shell::client::xdg_wm_base::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wayland_protocols::xdg::shell::client::xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        surface: &XdgSurface,
+        event: wayland_protocols::xdg::shell::client::xdg_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wayland_protocols::xdg::shell::client::xdg_surface::Event::Configure { serial } =
+            event
+        {
+            let mut observed = state.observed.lock().unwrap();
+            observed.configured = true;
+            observed.ack_serial = Some(serial);
+            surface.ack_configure(serial);
+        }
+    }
+}
+
+struct Harness {
+    runtime: RuntimeDir,
+    socket_name: String,
+    listener: ListeningSocket,
+    display: Display<AlboxState>,
+    state: AlboxState,
+    client_states: Vec<Arc<ServerClientState>>,
+    trust_pending: bool,
+}
+
+impl Harness {
+    fn new(name: &str) -> Self {
+        let runtime = RuntimeDir::prepare().unwrap();
+        let unique = format!("{}-{}", name, std::process::id());
+        let listener = runtime.socket(&unique).unwrap();
+        let display: Display<AlboxState> = Display::new().unwrap();
+        let shared = SharedState::new();
+        let state = AlboxState::new(&display.handle(), shared);
+        Self {
+            runtime,
+            socket_name: unique,
+            listener,
+            display,
+            state,
+            client_states: Vec::new(),
+            trust_pending: false,
+        }
+    }
+
+    fn trust_next(&mut self, trusted: bool) {
+        self.trust_pending = trusted;
+    }
+
+    fn pump(&mut self, ticks: usize) {
+        for _ in 0..ticks {
+            if let Ok(Some(stream)) = self.listener.accept() {
+                let cs = Arc::new(ServerClientState {
+                    disconnects: self.state.disconnects.clone(),
+                    ..Default::default()
+                });
+                let client = self
+                    .display
+                    .handle()
+                    .insert_client(stream, cs.clone())
+                    .unwrap();
+                if self.trust_pending {
+                    self.state.trust_launcher(client.id());
+                    self.trust_pending = false;
+                }
+                self.client_states.push(cs);
+            }
+            let _ = self.display.dispatch_clients(&mut self.state);
+            self.state.drain_disconnects();
+            self.state.tick();
+            let _ = self.display.flush_clients();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+struct SurfaceClient {
+    conn: Connection,
+    queue: EventQueue<ClientData>,
+    data: ClientData,
+    observed: Arc<Mutex<Observed>>,
+}
+
+impl SurfaceClient {
+    fn connect(harness: &mut Harness) -> Self {
+        let socket_path = harness.runtime.path().join(&harness.socket_name);
+        let stream = wait_connect(&socket_path);
+        let conn = Connection::from_socket(stream).unwrap();
+        let mut queue: EventQueue<ClientData> = conn.new_event_queue();
+        let mut data = ClientData::default();
+        let observed = data.observed.clone();
+        let qh = queue.handle();
+        let _registry = conn.display().get_registry(&qh, ());
+        for _ in 0..100 {
+            Self::step(&conn, &mut queue, &mut data);
+            harness.pump(1);
+            if data.compositor.is_some()
+                && data.shm.is_some()
+                && data.wm_base.is_some()
+                && data.seat.is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let qh = queue.handle();
+        let seat = data.seat.clone().expect("wl_seat");
+        let _keyboard = seat.get_keyboard(&qh, ());
+        Self {
+            conn,
+            queue,
+            data,
+            observed,
+        }
+    }
+
+    fn init_surfaces(&mut self, harness: &mut Harness, title: &str) {
+        let qh = self.queue.handle();
+        let surface = self
+            .data
+            .compositor
+            .clone()
+            .expect("wl_compositor")
+            .create_surface(&qh, ());
+        let xdg_surface = self
+            .data
+            .wm_base
+            .clone()
+            .expect("xdg_wm_base")
+            .get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        xdg_surface.set_window_geometry(0, 0, 64, 64);
+        toplevel.set_title(title.into());
+        for _ in 0..100 {
+            Self::step(&self.conn, &mut self.queue, &mut self.data);
+            harness.pump(1);
+            if self.observed.lock().unwrap().ack_serial.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut file = tempfile::tempfile().unwrap();
+        use std::io::Write;
+        let contents = vec![0x00u8, 0xff, 0x40, 0xff];
+        let mut pixels = Vec::with_capacity(64 * 64 * 4);
+        for _ in 0..64 * 64 {
+            pixels.extend_from_slice(&contents);
+        }
+        file.write_all(&pixels).unwrap();
+        let qh = self.queue.handle();
+        let pool =
+            self.data
+                .shm
+                .clone()
+                .expect("wl_shm")
+                .create_pool(file.as_fd(), 64 * 64 * 4, &qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            64,
+            64,
+            64 * 4,
+            wayland_client::protocol::wl_shm::Format::Argb8888,
+            &qh,
+            (),
+        );
+        surface.attach(Some(&buffer), 0, 0);
+        let _callback = surface.frame(&qh, ());
+        surface.commit();
+    }
+
+    fn step(conn: &Connection, queue: &mut EventQueue<ClientData>, data: &mut ClientData) {
+        let _ = conn.flush();
+        if let Some(guard) = conn.prepare_read() {
+            let _ = guard.read();
+        }
+        let _ = queue.dispatch_pending(data);
+    }
+
+    fn dispatch(&mut self, harness: &mut Harness) {
+        Self::step(&self.conn, &mut self.queue, &mut self.data);
+        harness.pump(1);
+    }
+
+    fn wait_for<F: Fn(&Observed) -> bool>(&mut self, harness: &mut Harness, predicate: F) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if predicate(&self.observed.lock().unwrap()) {
+                return true;
+            }
+            self.dispatch(harness);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        predicate(&self.observed.lock().unwrap())
+    }
+
+    fn key(&self, code: u32) -> u32 {
+        code
+    }
+}
+
+fn wait_connect(path: &std::path::Path) -> UnixStream {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(stream) = UnixStream::connect(path) {
+            return stream;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("socket never appeared: {}", path.display());
+}
+
+fn key_sequence(state: &mut AlboxState, codes: &[u32]) {
+    for code in codes {
+        dispatch_evdev_key(state, *code, KeyState::Pressed, 100);
+        dispatch_evdev_key(state, *code, KeyState::Released, 110);
+    }
+}
+
+#[test]
+fn kiosk_keyboard_focus_trust_and_restart() {
+    let mut harness = Harness::new("albox-kiosk-test-0");
+
+    harness.trust_next(true);
+    let mut launcher = SurfaceClient::connect(&mut harness);
+    launcher.init_surfaces(&mut harness, "real launcher");
+    assert!(
+        launcher.wait_for(&mut harness, |o| o.configured && o.frame_done),
+        "launcher configure/frame"
+    );
+    assert!(
+        launcher.wait_for(&mut harness, |o| o.enter > 0),
+        "launcher keyboard enter"
+    );
+
+    let codes = [
+        EVDEV_UP,
+        EVDEV_DOWN,
+        EVDEV_LEFT,
+        EVDEV_RIGHT,
+        EVDEV_ENTER,
+        EVDEV_BACK,
+        EVDEV_MENU,
+        EVDEV_HOME,
+    ];
+    key_sequence(&mut harness.state, &codes);
+    for _ in 0..30 {
+        launcher.dispatch(&mut harness);
+    }
+    let observed = launcher.observed.lock().unwrap();
+    for code in [
+        EVDEV_UP,
+        EVDEV_DOWN,
+        EVDEV_LEFT,
+        EVDEV_RIGHT,
+        EVDEV_ENTER,
+        EVDEV_BACK,
+        EVDEV_MENU,
+    ] {
+        assert!(
+            observed
+                .keys
+                .iter()
+                .any(|(key, pressed, _)| *key == launcher.key(code) && *pressed == 1),
+            "missing press for keycode {}",
+            launcher.key(code),
+        );
+        assert!(
+            observed
+                .keys
+                .iter()
+                .any(|(key, pressed, _)| *key == launcher.key(code) && *pressed == 0),
+            "missing release for keycode {}",
+            launcher.key(code),
+        );
+    }
+    assert!(
+        !observed
+            .keys
+            .iter()
+            .any(|(key, _, _)| *key == launcher.key(EVDEV_HOME)),
+        "HOME must not reach client"
+    );
+    assert!(observed.keys.iter().all(|(_, _, time)| *time >= 100));
+    drop(observed);
+
+    harness.trust_next(false);
+    let mut fake = SurfaceClient::connect(&mut harness);
+    fake.init_surfaces(&mut harness, "real launcher");
+    assert!(
+        fake.wait_for(&mut harness, |o| o.configured),
+        "fake client configured"
+    );
+    let before = fake.observed.lock().unwrap().enter;
+    key_sequence(&mut harness.state, &[EVDEV_UP, EVDEV_ENTER]);
+    for _ in 0..20 {
+        fake.dispatch(&mut harness);
+    }
+    assert_eq!(
+        fake.observed.lock().unwrap().enter,
+        before,
+        "untrusted client must not get focus"
+    );
+    assert!(
+        fake.observed.lock().unwrap().keys.is_empty(),
+        "untrusted client must not get keys"
+    );
+    assert_eq!(
+        harness.state.mapped_surfaces().len(),
+        1,
+        "only launcher is rendered in kiosk"
+    );
+    let rendered_client = harness.state.mapped_surfaces()[0].client().unwrap().id();
+    assert!(
+        harness
+            .state
+            .shell
+            .trusted_identity()
+            .unwrap()
+            .matches_client(&rendered_client),
+        "rendered surface belongs to trusted launcher",
+    );
+
+    drop(launcher);
+    harness.pump(20);
+    assert!(
+        harness.state.shell.trusted_identity().is_none(),
+        "launcher disconnect clears trust"
+    );
+    assert!(
+        harness.state.mapped_surfaces().is_empty(),
+        "no fallback rendering without launcher"
+    );
+
+    harness.state.clear_launcher();
+    harness.trust_next(true);
+    let mut relaunched = SurfaceClient::connect(&mut harness);
+    relaunched.init_surfaces(&mut harness, "relaunch");
+    assert!(
+        relaunched.wait_for(&mut harness, |o| o.configured && o.frame_done),
+        "restart configure/frame"
+    );
+    assert!(
+        relaunched.wait_for(&mut harness, |o| o.enter > 0),
+        "restart keyboard enter"
+    );
+    key_sequence(&mut harness.state, &[EVDEV_UP, EVDEV_ENTER]);
+    for _ in 0..20 {
+        relaunched.dispatch(&mut harness);
+    }
+    let observed = relaunched.observed.lock().unwrap();
+    assert!(observed
+        .keys
+        .iter()
+        .any(|(key, pressed, _)| *key == relaunched.key(EVDEV_UP) && *pressed == 1));
+    assert!(observed
+        .keys
+        .iter()
+        .any(|(key, pressed, _)| *key == relaunched.key(EVDEV_ENTER) && *pressed == 1));
+}

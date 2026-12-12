@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex};
+
 use smithay::delegate_compositor;
 use smithay::delegate_output;
 use smithay::delegate_seat;
@@ -23,11 +25,14 @@ use crate::state::AlboxState;
 #[derive(Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    pub disconnects: Arc<Mutex<Vec<ClientId>>>,
 }
 
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
-    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+    fn disconnected(&self, client_id: ClientId, _reason: DisconnectReason) {
+        self.disconnects.lock().unwrap().push(client_id);
+    }
 }
 
 impl BufferHandler for AlboxState {
@@ -59,6 +64,7 @@ impl CompositorHandler for AlboxState {
         }
         if !mapped {
             self.mapped.retain(|existing| existing != surface);
+            self.unregister_surface(surface);
         }
         self.sample_pixel = crate::state::sample_surface_pixel(surface);
         smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
@@ -79,7 +85,21 @@ impl XdgShellHandler for AlboxState {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         self.events.push("new_toplevel".into());
+        if self.register_toplevel(&surface) {
+            self.shared.record("launcher_toplevel");
+        }
         surface.send_configure();
+    }
+
+    fn ack_configure(
+        &mut self,
+        surface: WlSurface,
+        _configure: smithay::wayland::shell::xdg::Configure,
+    ) {
+        if self.shell.is_launcher_surface(&surface) {
+            self.configure_launcher();
+            self.sync_launcher_focus();
+        }
     }
 
     fn new_popup(&mut self, _surface: PopupSurface, _positioner: PositionerState) {}
