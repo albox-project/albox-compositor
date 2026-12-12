@@ -121,6 +121,8 @@ pub struct AlboxState {
     pub events: Vec<String>,
     pub mapped: Vec<WlSurface>,
     pub sample_pixel: Option<[u8; 4]>,
+    pub launcher_sample_pixel: Option<[u8; 4]>,
+    pub host_focus_gate: Option<bool>,
     pub frame_time: u32,
     pub launcher_focus_serial: Option<Serial>,
     pub disconnects: Arc<std::sync::Mutex<Vec<ClientId>>>,
@@ -170,6 +172,8 @@ impl AlboxState {
             events: Vec::new(),
             mapped: Vec::new(),
             sample_pixel: None,
+            launcher_sample_pixel: None,
+            host_focus_gate: None,
             frame_time: 0,
             launcher_focus_serial: None,
             disconnects: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -202,14 +206,24 @@ impl AlboxState {
         self.kiosk_mode = true;
         self.shell
             .trust_launcher(LauncherIdentity::from_client_id(id));
-        self.configure_launcher();
+        self.launcher_sample_pixel = None;
         self.shared.record("launcher_trusted");
     }
 
     pub fn clear_launcher(&mut self) {
         self.shell.clear_launcher();
+        self.launcher_sample_pixel = None;
         self.clear_keyboard_focus();
         self.shared.record("launcher_cleared");
+    }
+
+    pub fn set_host_focus_gate(&mut self, allowed: Option<bool>) {
+        self.host_focus_gate = allowed;
+        if allowed == Some(false) {
+            self.clear_keyboard_focus();
+        } else if allowed == Some(true) {
+            self.focus_configured_launcher();
+        }
     }
 
     pub fn is_kiosk(&self) -> bool {
@@ -220,15 +234,16 @@ impl AlboxState {
         &mut self,
         toplevel: &smithay::wayland::shell::xdg::ToplevelSurface,
     ) -> bool {
-        let trusted = self.shell.register_toplevel(toplevel);
-        if trusted {
-            self.configure_launcher();
-        }
-        trusted
+        self.shell.register_toplevel(toplevel)
     }
 
-    pub fn unregister_surface(&mut self, surface: &WlSurface) {
-        self.shell.unregister_surface(surface);
+    /// A mapped surface lost its buffer: drop its sample and keyboard focus.
+    /// A trusted toplevel stays registered so it can remap; it is rendered
+    /// and focused again only once mapped (see `mapped_surfaces`).
+    pub fn revoke_surface(&mut self, surface: &WlSurface) {
+        if self.shell.is_launcher_surface(surface) {
+            self.launcher_sample_pixel = None;
+        }
         if self.seat.keyboard().current_focus().as_ref() == Some(surface) {
             self.clear_keyboard_focus();
         }
@@ -236,17 +251,36 @@ impl AlboxState {
 
     pub fn configure_launcher(&mut self) {
         let toplevels = self.xdg_shell_state.toplevel_surfaces();
-        if let Some(toplevel) = self.shell.configured_toplevel(&toplevels) {
+        let unconfigured = toplevels.iter().find(|toplevel| {
+            toplevel.alive()
+                && self.shell.is_launcher_surface(toplevel.wl_surface())
+                && !crate::shell::CompositorShell::surface_is_configured(toplevel.wl_surface())
+        });
+        if let Some(toplevel) = unconfigured {
             self.shell.configure_toplevel(&toplevel, None);
         }
     }
 
     pub fn sync_launcher_focus(&mut self) {
-        self.clear_keyboard_focus();
-        self.configure_launcher();
+        if self.host_focus_gate == Some(false) {
+            return;
+        }
+        self.focus_configured_launcher();
+    }
+
+    fn focus_configured_launcher(&mut self) {
+        if self.host_focus_gate == Some(false) {
+            return;
+        }
         let toplevels = self.xdg_shell_state.toplevel_surfaces();
         if let Some(toplevel) = self.shell.configured_toplevel(&toplevels) {
             let surface = toplevel.wl_surface().clone();
+            let focused = self.seat.keyboard().current_focus();
+            if focused.as_ref() == Some(&surface) {
+                return;
+            }
+            let clear_serial = SERIAL_COUNTER.next_serial();
+            self.seat.keyboard().set_focus(self, None, clear_serial);
             let serial = SERIAL_COUNTER.next_serial();
             self.seat.keyboard().set_focus(self, Some(surface), serial);
             self.launcher_focus_serial = Some(serial);
@@ -261,6 +295,19 @@ impl AlboxState {
         self.launcher_focus_serial = None;
     }
 
+    pub fn surface_is_trusted_launcher(&self, surface: &WlSurface) -> bool {
+        self.shell
+            .trusted_identity()
+            .map(|identity| identity.matches_surface(surface))
+            .unwrap_or(false)
+    }
+
+    pub fn record_launcher_sample(&mut self, surface: &WlSurface, pixel: Option<[u8; 4]>) {
+        if self.surface_is_trusted_launcher(surface) && self.shell.is_launcher_surface(surface) {
+            self.launcher_sample_pixel = pixel;
+        }
+    }
+
     pub fn keyboard_focus_is_launcher(&self) -> bool {
         let focus = self.seat.keyboard().current_focus();
         focus
@@ -271,7 +318,11 @@ impl AlboxState {
 
     pub fn mapped_surfaces(&self) -> Vec<WlSurface> {
         if self.kiosk_mode {
-            self.shell.launcher_surfaces()
+            self.shell
+                .launcher_surfaces()
+                .into_iter()
+                .filter(|surface| self.mapped.contains(surface))
+                .collect()
         } else {
             self.mapped.clone()
         }

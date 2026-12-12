@@ -77,10 +77,6 @@ impl CompositorShell {
         }
     }
 
-    pub fn unregister_surface(&mut self, surface: &WlSurface) {
-        self.launcher_toplevels.remove(surface);
-    }
-
     pub fn is_launcher_surface(&self, surface: &WlSurface) -> bool {
         self.launcher_toplevels.contains(surface)
     }

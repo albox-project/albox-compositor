@@ -57,16 +57,25 @@ impl CompositorHandler for AlboxState {
                 .get::<SurfaceAttributes>()
                 .current()
                 .buffer
-                .is_some()
+                .as_ref()
+                .is_some_and(|b| matches!(b, smithay::wayland::compositor::BufferAssignment::NewBuffer(_)))
         });
         if mapped && !self.mapped.iter().any(|existing| existing == surface) {
             self.mapped.push(surface.clone());
         }
         if !mapped {
+            // A NULL-buffer commit before the first buffer is the normal
+            // xdg-shell handshake (winit sends one before waiting for the
+            // configure); only a commit after a mapped buffer is an unmap.
+            let was_mapped = self.mapped.iter().any(|existing| existing == surface);
             self.mapped.retain(|existing| existing != surface);
-            self.unregister_surface(surface);
+            if was_mapped {
+                self.revoke_surface(surface);
+            }
         }
-        self.sample_pixel = crate::state::sample_surface_pixel(surface);
+        let pixel = crate::state::sample_surface_pixel(surface);
+        self.sample_pixel = pixel;
+        self.record_launcher_sample(surface, pixel);
         smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
         self.events.push("commit".into());
     }
@@ -85,10 +94,13 @@ impl XdgShellHandler for AlboxState {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         self.events.push("new_toplevel".into());
-        if self.register_toplevel(&surface) {
+        let trusted = self.register_toplevel(&surface);
+        if trusted {
             self.shared.record("launcher_toplevel");
+            self.configure_launcher();
+        } else {
+            surface.send_configure();
         }
-        surface.send_configure();
     }
 
     fn ack_configure(
@@ -96,8 +108,9 @@ impl XdgShellHandler for AlboxState {
         surface: WlSurface,
         _configure: smithay::wayland::shell::xdg::Configure,
     ) {
-        if self.shell.is_launcher_surface(&surface) {
-            self.configure_launcher();
+        if self.shell.is_launcher_surface(&surface)
+            && crate::shell::CompositorShell::surface_is_configured(&surface)
+        {
             self.sync_launcher_focus();
         }
     }

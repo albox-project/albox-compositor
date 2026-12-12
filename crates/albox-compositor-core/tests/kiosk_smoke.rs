@@ -253,6 +253,7 @@ struct SurfaceClient {
     queue: EventQueue<ClientData>,
     data: ClientData,
     observed: Arc<Mutex<Observed>>,
+    surface: Option<wayland_client::protocol::wl_surface::WlSurface>,
 }
 
 impl SurfaceClient {
@@ -285,6 +286,7 @@ impl SurfaceClient {
             queue,
             data,
             observed,
+            surface: None,
         }
     }
 
@@ -305,6 +307,8 @@ impl SurfaceClient {
         let toplevel = xdg_surface.get_toplevel(&qh, ());
         xdg_surface.set_window_geometry(0, 0, 64, 64);
         toplevel.set_title(title.into());
+        // winit-style handshake: empty initial commit before the configure.
+        surface.commit();
         for _ in 0..100 {
             Self::step(&self.conn, &mut self.queue, &mut self.data);
             harness.pump(1);
@@ -339,6 +343,13 @@ impl SurfaceClient {
         );
         surface.attach(Some(&buffer), 0, 0);
         let _callback = surface.frame(&qh, ());
+        surface.commit();
+        self.surface = Some(surface);
+    }
+
+    fn unmap(&mut self) {
+        let surface = self.surface.as_ref().expect("mapped surface");
+        surface.attach(None, 0, 0);
         surface.commit();
     }
 
@@ -388,6 +399,84 @@ fn key_sequence(state: &mut AlboxState, codes: &[u32]) {
         dispatch_evdev_key(state, *code, KeyState::Pressed, 100);
         dispatch_evdev_key(state, *code, KeyState::Released, 110);
     }
+}
+
+#[test]
+fn host_focus_gate_blocks_ack_and_home_until_focus_returns() {
+    let mut harness = Harness::new("albox-host-gate-test");
+
+    harness.trust_next(true);
+    let mut launcher = SurfaceClient::connect(&mut harness);
+    launcher.init_surfaces(&mut harness, "gated launcher");
+    assert!(
+        launcher.wait_for(&mut harness, |o| o.configured && o.enter > 0),
+        "initial trusted focus"
+    );
+
+    harness.state.set_host_focus_gate(Some(false));
+    for _ in 0..10 {
+        launcher.dispatch(&mut harness);
+    }
+    let gated_enters = launcher.observed.lock().unwrap().enter;
+    let leaves = launcher.observed.lock().unwrap().leave;
+    assert!(leaves > 0, "Focus(false) clears keyboard focus");
+    assert!(
+        !harness.state.keyboard_focus_is_launcher(),
+        "gated compositor must not hold launcher focus"
+    );
+
+    key_sequence(&mut harness.state, &[EVDEV_HOME, EVDEV_RIGHT]);
+    for _ in 0..20 {
+        launcher.dispatch(&mut harness);
+    }
+    let observed = launcher.observed.lock().unwrap();
+    assert_eq!(observed.enter, gated_enters, "gated ACK/HOME must not refocus");
+    assert!(
+        !observed
+            .keys
+            .iter()
+            .any(|(key, pressed, _)| *key == launcher.key(EVDEV_RIGHT) && *pressed == 1),
+        "gated keys must not reach launcher"
+    );
+    drop(observed);
+
+    harness.state.set_host_focus_gate(Some(true));
+    launcher.wait_for(&mut harness, |o| o.enter > gated_enters);
+    assert!(
+        harness.state.keyboard_focus_is_launcher(),
+        "Focus(true) restores configured trusted focus"
+    );
+    key_sequence(&mut harness.state, &[EVDEV_RIGHT]);
+    for _ in 0..20 {
+        launcher.dispatch(&mut harness);
+    }
+    assert!(launcher
+        .observed
+        .lock()
+        .unwrap()
+        .keys
+        .iter()
+        .any(|(key, pressed, _)| *key == launcher.key(EVDEV_RIGHT) && *pressed == 1));
+}
+
+#[test]
+fn clear_launcher_sends_leave_to_live_client() {
+    let mut harness = Harness::new("albox-clear-leave-test");
+    harness.trust_next(true);
+    let mut launcher = SurfaceClient::connect(&mut harness);
+    launcher.init_surfaces(&mut harness, "live launcher");
+    assert!(
+        launcher.wait_for(&mut harness, |o| o.configured && o.enter > 0),
+        "trusted launcher focus"
+    );
+    harness.state.clear_launcher();
+    for _ in 0..10 {
+        launcher.dispatch(&mut harness);
+    }
+    assert!(
+        launcher.observed.lock().unwrap().leave > 0,
+        "clear_launcher sends leave to live trusted client"
+    );
 }
 
 #[test]
@@ -530,4 +619,28 @@ fn kiosk_keyboard_focus_trust_and_restart() {
         .keys
         .iter()
         .any(|(key, pressed, _)| *key == relaunched.key(EVDEV_ENTER) && *pressed == 1));
+}
+
+#[test]
+fn initial_empty_commit_keeps_trust_and_real_unmap_revokes_it() {
+    let mut harness = Harness::new("albox-initial-commit-test");
+    harness.trust_next(true);
+    let mut launcher = SurfaceClient::connect(&mut harness);
+    launcher.init_surfaces(&mut harness, "winit launcher");
+    assert!(
+        launcher.wait_for(&mut harness, |o| o.configured && o.frame_done && o.enter > 0),
+        "empty initial commit must not unregister the trusted toplevel"
+    );
+    assert_eq!(harness.state.mapped_surfaces().len(), 1, "rendered once mapped");
+    assert!(harness.state.launcher_sample_pixel.is_some());
+
+    launcher.unmap();
+    let leave = launcher.observed.lock().unwrap().leave;
+    assert!(
+        launcher.wait_for(&mut harness, |o| o.leave > leave),
+        "unmap revokes keyboard focus"
+    );
+    assert!(harness.state.mapped_surfaces().is_empty());
+    assert!(harness.state.launcher_sample_pixel.is_none());
+    assert!(!harness.state.keyboard_focus_is_launcher());
 }

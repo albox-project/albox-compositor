@@ -211,9 +211,7 @@ fn main() {
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let qh = queue.handle();
-    let seat = app.seat.clone().expect("wl_seat");
-    let _keyboard = seat.get_keyboard(&qh, ());
+    // wl_seat.capabilities creates the keyboard (single wl_keyboard).
     let qh = queue.handle();
     let surface = app
         .compositor
@@ -270,11 +268,13 @@ fn main() {
             && app.up_pressed.load(Ordering::SeqCst)
             && app.enter_pressed.load(Ordering::SeqCst)
             && app.back_pressed.load(Ordering::SeqCst)
-            && app.leaves.load(Ordering::SeqCst) > 0
-            && app.enters.load(Ordering::SeqCst) > 1
         {
             println!("KIOSK_CLIENT_OK");
             return;
+        }
+        if app.leaves.load(Ordering::SeqCst) > 0 {
+            eprintln!("kiosk client lost keyboard focus before completing checks");
+            std::process::exit(1);
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
