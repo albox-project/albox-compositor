@@ -1,6 +1,6 @@
 use std::env;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::fd::FromRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -20,22 +20,15 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Display;
 use smithay::utils::{IsAlive, Physical, Rectangle, Size};
 
-extern "C" fn on_sigterm(_: i32) {
-    TERMINATE.store(true, Ordering::SeqCst);
-}
-
 extern "C" {
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-    fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
-    fn _exit(status: i32) -> !;
 }
 
-const SIGTERM: i32 = 15;
 const F_GETFL: i32 = 3;
 const F_SETFL: i32 = 4;
 const O_NONBLOCK: i32 = 2048;
 
-pub fn run() {
+pub fn run(specs: Vec<launcher::AppSpec>) {
     let runtime = RuntimeDir::prepare().expect("runtime dir");
     let listener = runtime.socket(SOCKET_NAME).expect("wayland socket");
 
@@ -78,16 +71,8 @@ pub fn run() {
     if !headless {
         state.configure_output((output_size.w as u32, output_size.h as u32), 60_000);
     }
-    let mut supervisor = Supervisor::new(
-        launcher::load(&["ALBOX_LAUNCHER", "ALBOX_KIOSK_LAUNCHER"]),
-        runtime.path(),
-    );
+    let mut supervisor = Supervisor::new(specs, runtime.path());
     supervisor.tick(&mut display.handle(), &mut state);
-    let handles = supervisor.handles();
-    start_shutdown_watchdog(handles.clone());
-    unsafe {
-        signal(SIGTERM, on_sigterm);
-    }
 
     let mut clients = Vec::new();
     let mut render_pending = true;
@@ -134,7 +119,7 @@ pub fn run() {
             }
             apply_winit_event(&mut state, event, Some(&start));
         }
-        if close {
+        if close || TERMINATE.load(Ordering::SeqCst) {
             break;
         }
 
@@ -222,20 +207,7 @@ pub fn run() {
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    launcher::reap_all(&handles);
-}
-
-fn start_shutdown_watchdog(handles: Vec<launcher::Handle>) {
-    std::thread::spawn(move || loop {
-        if TERMINATE.load(Ordering::SeqCst) {
-            launcher::reap_all(&handles);
-            let _ = std::io::stdout().flush();
-            unsafe {
-                _exit(0);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    });
+    supervisor.reap_all();
 }
 
 fn render_and_submit(

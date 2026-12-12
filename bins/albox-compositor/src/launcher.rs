@@ -22,8 +22,23 @@ const DEFAULT_CONFIG: &str = "/etc/albox/compositor.toml";
 const CONFIG_ENV: &str = "ALBOX_COMPOSITOR_CONFIG";
 const HEALTHY_RUNTIME: Duration = Duration::from_secs(30);
 
-/// Set by SIGTERM on the host backend; stops respawning.
+/// Set by SIGTERM/SIGINT on either backend; stops respawning and ends the main loop.
 pub static TERMINATE: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: i32) {
+    TERMINATE.store(true, Ordering::SeqCst);
+}
+
+/// Routes SIGTERM and SIGINT to `TERMINATE` (async-signal-safe: one atomic store).
+pub fn install_signal_handlers() {
+    extern "C" {
+        fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    unsafe {
+        signal(2, on_signal);
+        signal(15, on_signal);
+    }
+}
 
 extern "C" {
     fn dup2(oldfd: i32, newfd: i32) -> i32;
@@ -91,24 +106,35 @@ pub fn parse(text: &str) -> Result<Vec<AppSpec>, String> {
         .collect()
 }
 
+/// Why the config could not be used; the marker line is already printed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    Missing,
+    Invalid,
+}
+
 /// Loads the config and applies the environment program override to entry 0.
 /// `override_vars` are tried in order; the first set one wins over entry 0's command.
-pub fn load(override_vars: &[&str]) -> Vec<AppSpec> {
-    let path = env::var_os(CONFIG_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG));
+/// An explicit `ALBOX_COMPOSITOR_CONFIG` that is missing or unreadable, or any invalid
+/// file, is fatal; only an absent default file runs app-less.
+pub fn load(override_vars: &[&str]) -> Result<Vec<AppSpec>, ConfigError> {
+    let explicit = env::var_os(CONFIG_ENV);
+    let path = explicit.as_ref().map(PathBuf::from).unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG));
     let file = match std::fs::read_to_string(&path) {
-        Ok(text) => parse(&text).unwrap_or_else(|reason| {
+        Ok(text) => parse(&text).map_err(|reason| {
             eprintln!("CONFIG_INVALID path={} reason={reason}", path.display());
-            Vec::new()
-        }),
+            ConfigError::Invalid
+        })?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             eprintln!("CONFIG_MISSING path={}", path.display());
+            if explicit.is_some() {
+                return Err(ConfigError::Missing);
+            }
             Vec::new()
         }
         Err(e) => {
             eprintln!("CONFIG_INVALID path={} reason={e}", path.display());
-            Vec::new()
+            return Err(ConfigError::Invalid);
         }
     };
     let override_var = override_vars.iter().find_map(|v| env::var_os(v).map(|p| (*v, p)));
@@ -123,7 +149,7 @@ pub fn load(override_vars: &[&str]) -> Vec<AppSpec> {
     for (index, app) in apps.iter().enumerate() {
         println!("LAUNCHER_CONFIG source={source} index={index} program={:?}", app.program);
     }
-    apps
+    Ok(apps)
 }
 
 /// An override replaces only entry 0's program and args (creating entry 0 when the file
@@ -172,7 +198,7 @@ fn should_restart(policy: RestartPolicy, failed: bool) -> bool {
     }
 }
 
-/// A child slot shared with the host shutdown watchdog.
+/// A child slot.
 #[derive(Clone)]
 pub struct Handle {
     index: usize,
@@ -218,9 +244,11 @@ impl Supervisor {
         !self.entries.is_empty()
     }
 
-    #[cfg(feature = "host")]
-    pub fn handles(&self) -> Vec<Handle> {
-        self.entries.iter().map(|e| e.handle.clone()).collect()
+    /// Kill and reap every child (shutdown), in config order.
+    pub fn reap_all(&self) {
+        for entry in &self.entries {
+            reap(&entry.handle);
+        }
     }
 
     /// Per entry, in config order: detect exit/disconnect, reap, then apply the restart
@@ -374,14 +402,6 @@ fn spawn(
             let _ = child.wait();
             Err(format!("insert client: {e}"))
         }
-    }
-}
-
-/// Kill and reap every child (shutdown), in config order.
-#[cfg(feature = "host")]
-pub fn reap_all(handles: &[Handle]) {
-    for handle in handles {
-        reap(handle);
     }
 }
 

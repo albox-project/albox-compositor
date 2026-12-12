@@ -84,26 +84,48 @@ start_compositor() {
   echo "compositor socket never appeared" >&2; cat "$3" >&2; exit 1
 }
 
-# No config / invalid config: no app is started and a public client is never trusted.
+# Explicit missing / invalid config is fatal: marker on stderr, exit 3, no socket, no app.
 for case in missing invalid; do
-  rt="$runtime/$case"; log="$runtime/$case.log"; clog="$runtime/$case-client.log"
-  cfg="$runtime/$case.toml"
+  rt="$runtime/$case"; log="$runtime/$case.log"; cfg="$runtime/$case.toml"
+  mkdir -p "$rt"; chmod 700 "$rt"
   [ "$case" = invalid ] && printf 'this is [not toml\n' >"$cfg"
-  start_compositor "$rt" "$cfg" "$log"
-  env -u WAYLAND_SOCKET XDG_RUNTIME_DIR="$rt" WAYLAND_DISPLAY=albox-compositor-0 \
-    "$launcher_bin" >"$clog" 2>&1 &
-  public_pid=$!
-  sleep 1
-  kill "$public_pid" 2>/dev/null || true; wait "$public_pid" 2>/dev/null || true
   want=CONFIG_MISSING; [ "$case" = invalid ] && want=CONFIG_INVALID
+  status=0
+  env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u ALBOX_LAUNCHER -u ALBOX_KIOSK_LAUNCHER \
+    -u ALBOX_BOARD_CLIENT -u ALBOX_LAUNCHER_ARGS \
+    XDG_RUNTIME_DIR="$rt" ALBOX_COMPOSITOR_CONFIG="$cfg" ALBOX_HEADLESS_HOST=1 \
+    "$compositor_bin" >"$log" 2>&1 || status=$?
+  [ "$status" = 3 ] || { echo "$case config: exit $status, want 3" >&2; cat "$log" >&2; exit 1; }
   grep -q "$want path=$cfg" "$log" || { echo "no $want line" >&2; cat "$log" >&2; exit 1; }
-  if grep -q 'LAUNCHER_SPAWNED' "$log" || grep -q 'CLIENT_KEYBOARD_ENTER' "$clog" \
-     || grep -q 'pixel=00ff40ff' "$log"; then
-    echo "$case config: public client was trusted or an app started" >&2
-    cat "$log" "$clog" >&2; exit 1
+  if [ -e "$rt/albox-compositor-0" ] || grep -q 'LAUNCHER_SPAWNED' "$log"; then
+    echo "$case config: socket or app started" >&2; cat "$log" >&2; exit 1
   fi
-  reap "$compositor_pid"; compositor_pid=""
 done
+
+# No ALBOX_COMPOSITOR_CONFIG and no default file: optional, runs app-less and never
+# trusts a public client.
+rt="$runtime/default-missing"; log="$runtime/default-missing.log"; clog="$runtime/default-missing-client.log"
+mkdir -p "$rt"; chmod 700 "$rt"
+env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u ALBOX_LAUNCHER -u ALBOX_KIOSK_LAUNCHER \
+  -u ALBOX_BOARD_CLIENT -u ALBOX_TRUST_FIRST_CLIENT -u ALBOX_LAUNCHER_ARGS -u ALBOX_COMPOSITOR_CONFIG \
+  XDG_RUNTIME_DIR="$rt" ALBOX_HOST_KEY_FD=9 ALBOX_HEADLESS_HOST=1 "$compositor_bin" >"$log" 2>&1 &
+compositor_pid=$!
+for _ in $(seq 1 200); do
+  [ -S "$rt/albox-compositor-0" ] && break
+  kill -0 "$compositor_pid" 2>/dev/null || break
+  sleep 0.05
+done
+[ -S "$rt/albox-compositor-0" ] || { echo "default-missing: no socket" >&2; cat "$log" >&2; exit 1; }
+env -u WAYLAND_SOCKET XDG_RUNTIME_DIR="$rt" WAYLAND_DISPLAY=albox-compositor-0 \
+  "$launcher_bin" >"$clog" 2>&1 &
+public_pid=$!
+sleep 1
+kill "$public_pid" 2>/dev/null || true; wait "$public_pid" 2>/dev/null || true
+grep -q 'CONFIG_MISSING path=/etc/albox/compositor.toml' "$log" || { echo "no default CONFIG_MISSING" >&2; cat "$log" >&2; exit 1; }
+if grep -q 'LAUNCHER_SPAWNED' "$log" || grep -q 'CLIENT_KEYBOARD_ENTER' "$clog" || grep -q 'pixel=00ff40ff' "$log"; then
+  echo "default-missing: public client trusted or app started" >&2; cat "$log" "$clog" >&2; exit 1
+fi
+reap "$compositor_pid"; compositor_pid=""
 
 # Managed apps named by the config only: entry 0 is the kiosk, entry 1 a long-running
 # helper, entry 2 a helper that cannot spawn and must never be retried.

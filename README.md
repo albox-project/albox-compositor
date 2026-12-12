@@ -225,12 +225,21 @@ With `never`/`on-failure` on entry 0 the kiosk can stay blank until an external 
 **Isolation.** Each entry is supervised independently; a spawn failure or crash affects only
 that entry and is logged per app (`APP_SPAWNED`/`APP_EXITED`/`APP_SPAWN_FAILED`/`APP_RESTART_IN`/
 `APP_REAPED index=N program=...`; entry 0 keeps the `LAUNCHER_*` markers with `index=0`).
-Losing kiosk trust never kills or reschedules helpers. A missing file logs
-`CONFIG_MISSING path=...`, an invalid one `CONFIG_INVALID path=... reason=...` (unknown fields
-such as `role` are invalid); in both cases no app is started and the compositor stays up.
+Losing kiosk trust never kills or reschedules helpers. An absent *default*
+`/etc/albox/compositor.toml` logs `CONFIG_MISSING path=...` and runs app-less. An explicit
+`ALBOX_COMPOSITOR_CONFIG` that is missing or unreadable, or any invalid file, logs
+`CONFIG_MISSING`/`CONFIG_INVALID path=... reason=...` (unknown fields such as `role` are invalid)
+and the process exits 3 before any display, seat or DRM resource is acquired.
+
+**Shutdown and exit statuses.** SIGTERM and SIGINT (one handler, both backends) stop respawning,
+kill and reap every app in config order (`LAUNCHER_REAPED`/`APP_REAPED`), tear DRM down once
+(`BOARD_DRM_TEARDOWN`) and exit 0. Other statuses: 1 a DRM backend error (`BOARD_DRM_FATAL`),
+2 a backend feature selection error, 3 a config error. The DRM teardown on a real board is
+verified on the board, not by the host test. `albox-compositor --version` prints
+`albox-compositor <version> <git hash|unknown>`; the hash is the compile-time environment variable
+`ALBOX_GIT_HASH` (the recipe sets it; unset or empty prints `unknown`).
 
 **Overrides.** `ALBOX_LAUNCHER`/`ALBOX_KIOSK_LAUNCHER` (host) and `ALBOX_BOARD_CLIENT` (DRM)
 replace only entry 0's program (args from `ALBOX_LAUNCHER_ARGS`), creating entry 0 when the file
 has none; entry 0's env/restart and entries 1.. still start. To isolate a board smoke from
-helpers set `ALBOX_COMPOSITOR_CONFIG` to an empty file. Child cleanup on the DRM path is left
-to the service manager (systemd `KillMode=control-group`).
+helpers set `ALBOX_COMPOSITOR_CONFIG` to an empty file.

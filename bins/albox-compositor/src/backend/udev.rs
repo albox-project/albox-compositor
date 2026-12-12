@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,7 @@ use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::Display;
 
 use super::drm::DrmBoard;
-use crate::launcher::{self, Supervisor, SOCKET_NAME};
+use crate::launcher::{self, Supervisor, SOCKET_NAME, TERMINATE};
 
 pub struct SessionLifetime {
     pub session: LibSeatSession,
@@ -57,7 +58,7 @@ impl SessionLifetime {
     }
 }
 
-pub fn run(shared: SharedState) -> Result<(), String> {
+pub fn run(shared: SharedState, specs: Vec<launcher::AppSpec>) -> Result<(), String> {
     let mut sessions = SessionLifetime::open()?;
     let seat_name = sessions.seat_name.clone();
     let card = sessions.card()?;
@@ -84,7 +85,7 @@ pub fn run(shared: SharedState) -> Result<(), String> {
         drm_generation: 1,
         flip_id: 0,
         launcher: Supervisor::new(
-            launcher::load(&["ALBOX_BOARD_CLIENT"]),
+            specs,
             std::path::Path::new(&std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default()),
         ),
     };
@@ -249,9 +250,18 @@ pub fn run(shared: SharedState) -> Result<(), String> {
         )
         .map_err(|e| format!("timer source: {e}"))?;
 
-    event_loop
-        .run(None, &mut state, |_| {})
-        .map_err(|e| format!("event loop run: {e}"))?;
+    // Bounded turns so a signal is noticed even when no source is ready. A signal that
+    // interrupts a dispatch (EINTR) is a clean stop; dropping `state` reaps the apps and
+    // tears DRM down.
+    while !TERMINATE.load(Ordering::SeqCst) {
+        if let Err(error) = event_loop.dispatch(Some(Duration::from_millis(100)), &mut state) {
+            if TERMINATE.load(Ordering::SeqCst) {
+                break;
+            }
+            return Err(format!("event loop run: {error}"));
+        }
+    }
+    println!("BOARD_SHUTDOWN signal");
     Ok(())
 }
 
@@ -299,6 +309,16 @@ struct BoardState {
     launcher: Supervisor,
 }
 
+impl Drop for BoardState {
+    /// Every exit path after the apps or DRM exist: reap the apps, then release DRM once.
+    fn drop(&mut self) {
+        self.launcher.reap_all();
+        if let Some(drm) = self.drm.take() {
+            drm.teardown();
+        }
+    }
+}
+
 impl BoardState {
     fn on_session_pause(&mut self) {
         self.active = false;
@@ -320,6 +340,9 @@ impl BoardState {
         session: &mut LibSeatSession,
         card: &std::path::Path,
     ) -> Result<(), String> {
+        if TERMINATE.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         self.albox.shared.record("seat_activate");
         println!("BOARD_SEAT_ACTIVATE card={}", self.card.display());
         let fd = session
