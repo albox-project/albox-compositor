@@ -24,6 +24,9 @@ use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
 #[derive(Default, Debug)]
 struct Observed {
     configured: bool,
+    /// Last xdg_toplevel.configure: (width, height, fullscreen).
+    toplevel: Option<(i32, i32, bool)>,
+    toplevel_configures: usize,
     ack_serial: Option<u32>,
     frame_done: bool,
     enter: usize,
@@ -90,7 +93,6 @@ noop_dispatch!(WlShm);
 noop_dispatch!(WlShmPool);
 noop_dispatch!(wayland_client::protocol::wl_buffer::WlBuffer);
 noop_dispatch!(wayland_client::protocol::wl_surface::WlSurface);
-noop_dispatch!(XdgToplevel);
 
 impl Dispatch<WlCallback, ()> for ClientData {
     fn event(
@@ -149,6 +151,32 @@ impl Dispatch<WlKeyboard, ()> for ClientData {
             }
             Event::Keymap { .. } | Event::Modifiers { .. } | Event::RepeatInfo { .. } => {}
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<XdgToplevel, ()> for ClientData {
+    fn event(
+        state: &mut Self,
+        _proxy: &XdgToplevel,
+        event: <XdgToplevel as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        use wayland_protocols::xdg::shell::client::xdg_toplevel::{Event, State};
+        if let Event::Configure {
+            width,
+            height,
+            states,
+        } = event
+        {
+            let fullscreen = states
+                .chunks_exact(4)
+                .any(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) == State::Fullscreen as u32);
+            let mut observed = state.observed.lock().unwrap();
+            observed.toplevel = Some((width, height, fullscreen));
+            observed.toplevel_configures += 1;
         }
     }
 }
@@ -345,6 +373,31 @@ impl SurfaceClient {
         let _callback = surface.frame(&qh, ());
         surface.commit();
         self.surface = Some(surface);
+    }
+
+    fn commit_buffer(&mut self, width: i32, height: i32) {
+        use std::io::Write;
+        let qh = self.queue.handle();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&vec![0x40u8; (width * height * 4) as usize]).unwrap();
+        let pool = self
+            .data
+            .shm
+            .clone()
+            .expect("wl_shm")
+            .create_pool(file.as_fd(), width * height * 4, &qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            width,
+            height,
+            width * 4,
+            wayland_client::protocol::wl_shm::Format::Argb8888,
+            &qh,
+            (),
+        );
+        let surface = self.surface.as_ref().expect("mapped surface");
+        surface.attach(Some(&buffer), 0, 0);
+        surface.commit();
     }
 
     fn unmap(&mut self) {
@@ -643,4 +696,64 @@ fn initial_empty_commit_keeps_trust_and_real_unmap_revokes_it() {
     assert!(harness.state.mapped_surfaces().is_empty());
     assert!(harness.state.launcher_sample_pixel.is_none());
     assert!(!harness.state.keyboard_focus_is_launcher());
+}
+
+/// Size of the wl_shm buffer the server currently holds for the first mapped surface.
+fn server_buffer_size(state: &AlboxState) -> Option<(i32, i32)> {
+    let surface = state.mapped.first()?;
+    smithay::backend::renderer::utils::with_renderer_surface_state(surface, |state| {
+        state.buffer_size().map(|size| (size.w, size.h))
+    })
+    .flatten()
+}
+
+#[test]
+fn trusted_launcher_is_configured_fullscreen_at_output_size() {
+    let mut harness = Harness::new("albox-kiosk-size-0");
+    harness.trust_next(true);
+    let mut launcher = SurfaceClient::connect(&mut harness);
+    launcher.init_surfaces(&mut harness, "real launcher");
+    assert!(
+        launcher.wait_for(&mut harness, |o| o.toplevel == Some((640, 360, true))),
+        "initial fullscreen configure at output size"
+    );
+    let configures = launcher.observed.lock().unwrap().toplevel_configures;
+
+    // Same-size focus changes and reactivation send no new configure.
+    harness.state.set_host_focus_gate(Some(false));
+    harness.state.set_host_focus_gate(Some(true));
+    harness.state.configure_output((640, 360), 60_000);
+    for _ in 0..20 {
+        launcher.dispatch(&mut harness);
+    }
+    assert_eq!(launcher.observed.lock().unwrap().toplevel_configures, configures);
+
+    // Mode change: configure re-sent, and the client's matching buffer is what the server holds.
+    harness.state.configure_output((800, 600), 60_000);
+    assert!(
+        launcher.wait_for(&mut harness, |o| o.toplevel == Some((800, 600, true))),
+        "configure re-sent on output mode change"
+    );
+    launcher.commit_buffer(800, 600);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while server_buffer_size(&harness.state) != Some((800, 600)) && Instant::now() < deadline {
+        launcher.dispatch(&mut harness);
+    }
+    assert_eq!(server_buffer_size(&harness.state), Some((800, 600)));
+
+    harness.state.configure_output((3840, 2160), 60_000);
+    assert!(
+        launcher.wait_for(&mut harness, |o| o.toplevel == Some((3840, 2160, true))),
+        "4K configure"
+    );
+
+    // A non-trusted toplevel gets no kiosk sizing.
+    let mut fake = SurfaceClient::connect(&mut harness);
+    fake.init_surfaces(&mut harness, "fake");
+    assert!(fake.wait_for(&mut harness, |o| o.configured), "fake configured");
+    let fake_top = fake.observed.lock().unwrap().toplevel;
+    assert!(
+        matches!(fake_top, Some((0, 0, false)) | None),
+        "untrusted toplevel sized: {fake_top:?}"
+    );
 }

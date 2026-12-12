@@ -83,6 +83,10 @@ pub fn run() {
             apply_winit_event(&mut state, event, None);
         }
     }
+    let mut output_size = backend.window_size();
+    if !headless {
+        state.configure_output((output_size.w as u32, output_size.h as u32), 60_000);
+    }
     let launcher = spawn_launcher(&runtime, socket_name, &display, &mut state);
     let launcher = Arc::new(Mutex::new(launcher));
     start_shutdown_watchdog(launcher.clone());
@@ -172,6 +176,15 @@ pub fn run() {
         }
         if was_trusted && state.shell.trusted_identity().is_none() {
             println!("LAUNCHER_CLEARED focus={}", state.keyboard_focus_is_launcher());
+        }
+
+        if !headless {
+            let size = backend.window_size();
+            if size != output_size && size.w > 0 && size.h > 0 {
+                output_size = size;
+                state.configure_output((size.w as u32, size.h as u32), 60_000);
+                render_pending = true;
+            }
         }
 
         let now = Instant::now();

@@ -157,4 +157,15 @@ for code in 103 28 1; do
   }
 done
 
+# Fullscreen kiosk sizing: the client followed the 640x360 output configure and
+# committed a buffer of exactly that size, for both launches.
+for log in "$compositor_log" "$restart_log"; do
+  for marker in 'CLIENT_FULLSCREEN_SIZE width=640 height=360' 'CLIENT_BUFFER_COMMITTED width=640 height=360'; do
+    grep -q "$marker" "$log" || {
+      echo "missing '$marker' in $log" >&2
+      cat "$log" >&2; exit 1
+    }
+  done
+done
+
 echo KIOSK_FOCUS_OK

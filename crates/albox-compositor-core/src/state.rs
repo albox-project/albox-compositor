@@ -6,7 +6,7 @@ use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{DisplayHandle, ListeningSocket};
-use smithay::utils::{IsAlive, Serial, Transform, SERIAL_COUNTER};
+use smithay::utils::{IsAlive, Logical, Serial, Size, Transform, SERIAL_COUNTER};
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::shell::xdg::XdgShellState;
@@ -301,15 +301,23 @@ impl AlboxState {
         }
     }
 
+    /// Output size in logical pixels (mode, transform and scale applied);
+    /// never zero.
+    pub fn output_logical_size(&self) -> Size<i32, Logical> {
+        let mode = self.output.current_mode().map(|m| m.size).unwrap_or_default();
+        let physical = self.output.current_transform().transform_size(mode);
+        let scale = self.output.current_scale().fractional_scale();
+        let dim = |v: i32| ((v as f64 / scale).round() as i32).max(1);
+        (dim(physical.w), dim(physical.h)).into()
+    }
+
+    /// Size every live trusted toplevel to the output; no-op when unchanged.
     pub fn configure_launcher(&mut self) {
-        let toplevels = self.xdg_shell_state.toplevel_surfaces();
-        let unconfigured = toplevels.iter().find(|toplevel| {
-            toplevel.alive()
-                && self.shell.is_launcher_surface(toplevel.wl_surface())
-                && !crate::shell::CompositorShell::surface_is_configured(toplevel.wl_surface())
-        });
-        if let Some(toplevel) = unconfigured {
-            self.shell.configure_toplevel(&toplevel, None);
+        let size = self.output_logical_size();
+        for toplevel in self.xdg_shell_state.toplevel_surfaces() {
+            if toplevel.alive() && self.shell.is_launcher_surface(toplevel.wl_surface()) {
+                self.shell.configure_toplevel(toplevel, None, size);
+            }
         }
     }
 
@@ -419,6 +427,7 @@ impl AlboxState {
             None,
         );
         self.output.set_preferred(mode);
+        self.configure_launcher();
     }
 }
 

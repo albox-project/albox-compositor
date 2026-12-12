@@ -22,6 +22,8 @@ struct App {
     seat: Option<WlSeat>,
     keyboard: Option<WlKeyboard>,
     configured: Arc<AtomicBool>,
+    /// Last xdg_toplevel.configure: (width, height, fullscreen).
+    toplevel_config: Option<(i32, i32, bool)>,
     framed: Arc<AtomicBool>,
     enters: Arc<AtomicUsize>,
     leaves: Arc<AtomicUsize>,
@@ -80,7 +82,30 @@ noop_dispatch!(WlShm);
 noop_dispatch!(WlShmPool);
 noop_dispatch!(wayland_client::protocol::wl_buffer::WlBuffer);
 noop_dispatch!(wayland_client::protocol::wl_surface::WlSurface);
-noop_dispatch!(XdgToplevel);
+
+impl Dispatch<XdgToplevel, ()> for App {
+    fn event(
+        state: &mut Self,
+        _proxy: &XdgToplevel,
+        event: <XdgToplevel as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        use wayland_protocols::xdg::shell::client::xdg_toplevel::{Event, State};
+        if let Event::Configure {
+            width,
+            height,
+            states,
+        } = event
+        {
+            let fullscreen = states
+                .chunks_exact(4)
+                .any(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) == State::Fullscreen as u32);
+            state.toplevel_config = Some((width, height, fullscreen));
+        }
+    }
+}
 
 impl Dispatch<WlCallback, ()> for App {
     fn event(
@@ -224,7 +249,6 @@ fn main() {
         .expect("xdg_wm_base")
         .get_xdg_surface(&surface, &qh, ());
     let toplevel = xdg_surface.get_toplevel(&qh, ());
-    xdg_surface.set_window_geometry(0, 0, 128, 128);
     toplevel.set_title("albox launcher".into());
     for _ in 0..2000 {
         step(&conn, &mut queue, &mut app);
@@ -234,10 +258,20 @@ fn main() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 
+    let (width, height) = match app.toplevel_config {
+        Some((w, h, true)) if w > 0 && h > 0 => (w, h),
+        other => {
+            eprintln!("kiosk client: no positive fullscreen configure: {other:?}");
+            std::process::exit(1);
+        }
+    };
+    println!("CLIENT_FULLSCREEN_SIZE width={width} height={height}");
+    xdg_surface.set_window_geometry(0, 0, width, height);
+
     let mut file = tempfile::tempfile().unwrap();
     use std::io::Write;
-    let mut pixels = Vec::with_capacity(128 * 128 * 4);
-    for _ in 0..128 * 128 {
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for _ in 0..width * height {
         pixels.extend_from_slice(&[0x00, 0xff, 0x40, 0xff]);
     }
     file.write_all(&pixels).unwrap();
@@ -246,12 +280,12 @@ fn main() {
         .shm
         .clone()
         .expect("wl_shm")
-        .create_pool(file.as_fd(), 128 * 128 * 4, &qh, ());
+        .create_pool(file.as_fd(), width * height * 4, &qh, ());
     let buffer = pool.create_buffer(
         0,
-        128,
-        128,
-        128 * 4,
+        width,
+        height,
+        width * 4,
         wayland_client::protocol::wl_shm::Format::Argb8888,
         &qh,
         (),
@@ -259,6 +293,7 @@ fn main() {
     surface.attach(Some(&buffer), 0, 0);
     let _callback = surface.frame(&qh, ());
     surface.commit();
+    println!("CLIENT_BUFFER_COMMITTED width={width} height={height}");
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while std::time::Instant::now() < deadline {

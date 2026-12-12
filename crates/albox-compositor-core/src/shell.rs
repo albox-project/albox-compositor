@@ -5,7 +5,7 @@ use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource;
-use smithay::utils::IsAlive;
+use smithay::utils::{IsAlive, Logical, Size};
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::xdg::{ToplevelStateSet, ToplevelSurface, XdgToplevelSurfaceData};
 
@@ -100,9 +100,21 @@ impl CompositorShell {
             .cloned()
     }
 
-    pub fn configure_toplevel(&self, toplevel: &ToplevelSurface, output: Option<&WlOutput>) {
+    /// Configure a kiosk toplevel fullscreen at the output's logical size.
+    /// Skipped when that size is already pending, so same-size reactivation
+    /// and repeated calls send nothing.
+    pub fn configure_toplevel(
+        &self,
+        toplevel: &ToplevelSurface,
+        output: Option<&WlOutput>,
+        size: Size<i32, Logical>,
+    ) {
+        let unchanged = toplevel.with_pending_state(|state| state.size == Some(size));
+        if unchanged {
+            return;
+        }
         toplevel.with_pending_state(|state| {
-            state.size = None;
+            state.size = Some(size);
             state.states = ToplevelStateSet::default();
             state.states.set(ToplevelState::Fullscreen);
             state.states.set(ToplevelState::Activated);
