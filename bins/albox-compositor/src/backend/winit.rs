@@ -1,16 +1,13 @@
 use std::env;
-use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
-use std::os::unix::process::ExitStatusExt;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::Child;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::launcher::{self, Supervisor, SOCKET_NAME, TERMINATE};
 use albox_compositor_core::{dispatch_evdev_key, AlboxState, ClientState, RuntimeDir, SharedState};
 use smithay::backend::input::{InputEvent, KeyState, KeyboardKeyEvent};
 use smithay::backend::renderer::element::surface::{
@@ -24,8 +21,6 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Display;
 use smithay::utils::{IsAlive, Physical, Rectangle, Size};
 
-static TERMINATE: AtomicBool = AtomicBool::new(false);
-
 extern "C" fn on_sigterm(_: i32) {
     TERMINATE.store(true, Ordering::SeqCst);
 }
@@ -33,8 +28,6 @@ extern "C" fn on_sigterm(_: i32) {
 extern "C" {
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
-    fn dup2(oldfd: i32, newfd: i32) -> i32;
-    fn close(fd: i32) -> i32;
     fn _exit(status: i32) -> !;
 }
 
@@ -45,8 +38,7 @@ const O_NONBLOCK: i32 = 2048;
 
 pub fn run() {
     let runtime = RuntimeDir::prepare().expect("runtime dir");
-    let socket_name = "albox-compositor-0";
-    let listener = runtime.socket(socket_name).expect("wayland socket");
+    let listener = runtime.socket(SOCKET_NAME).expect("wayland socket");
 
     let mut display: Display<AlboxState> = Display::new().expect("display");
     let shared = SharedState::new();
@@ -87,8 +79,12 @@ pub fn run() {
     if !headless {
         state.configure_output((output_size.w as u32, output_size.h as u32), 60_000);
     }
-    let launcher = spawn_launcher(&runtime, socket_name, &display, &mut state);
-    let launcher = Arc::new(Mutex::new(launcher));
+    let mut supervisor = Supervisor::new(
+        launcher::load(&["ALBOX_LAUNCHER", "ALBOX_KIOSK_LAUNCHER"]),
+        runtime.path(),
+    );
+    supervisor.tick(&mut display.handle(), &mut state);
+    let launcher = supervisor.child.clone();
     start_shutdown_watchdog(launcher.clone());
     unsafe {
         signal(SIGTERM, on_sigterm);
@@ -103,9 +99,11 @@ pub fn run() {
                 .handle()
                 .insert_client(stream, Arc::new(state.client_state()))
             {
-                if env::var_os("ALBOX_TRUST_FIRST_CLIENT").is_some()
-                    && state.shell.trusted_identity().is_none()
-                {
+                if launcher::trust_first_client(
+                    env::var_os("ALBOX_TRUST_FIRST_CLIENT").is_some(),
+                    supervisor.managed(),
+                    state.shell.trusted_identity().is_some(),
+                ) {
                     state.trust_launcher(client.id());
                 }
                 clients.push(client);
@@ -118,6 +116,10 @@ pub fn run() {
         {
             let collected = events.clone();
             let _ = window.dispatch_new_events(|event| {
+                // Headless is a diagnostic mode: the parent window's focus must not gate the launcher.
+                if matches!(event, WinitEvent::Focus(_)) && headless {
+                    return;
+                }
                 if matches!(
                     event,
                     WinitEvent::Focus(_) | WinitEvent::Input(_) | WinitEvent::CloseRequested
@@ -162,18 +164,7 @@ pub fn run() {
 
         let was_trusted = state.shell.trusted_identity().is_some();
         state.drain_disconnects();
-        if headless {
-            let child_exited = {
-                let mut guard = launcher.lock().unwrap();
-                guard
-                    .as_mut()
-                    .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
-            };
-            if child_exited {
-                state.clear_launcher();
-                *launcher.lock().unwrap() = None;
-            }
-        }
+        supervisor.tick(&mut display.handle(), &mut state);
         if was_trusted && state.shell.trusted_identity().is_none() {
             println!("LAUNCHER_CLEARED focus={}", state.keyboard_focus_is_launcher());
         }
@@ -232,13 +223,13 @@ pub fn run() {
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    reap_launcher(&launcher);
+    launcher::reap(&launcher);
 }
 
 fn start_shutdown_watchdog(launcher: Arc<Mutex<Option<Child>>>) {
     std::thread::spawn(move || loop {
         if TERMINATE.load(Ordering::SeqCst) {
-            reap_launcher(&launcher);
+            launcher::reap(&launcher);
             let _ = std::io::stdout().flush();
             unsafe {
                 _exit(0);
@@ -246,43 +237,6 @@ fn start_shutdown_watchdog(launcher: Arc<Mutex<Option<Child>>>) {
         }
         std::thread::sleep(Duration::from_millis(10));
     });
-}
-
-fn reap_launcher(launcher: &Mutex<Option<Child>>) {
-    let mut guard = launcher.lock().unwrap();
-    let Some(child) = guard.as_mut() else {
-        return;
-    };
-    let _ = child.kill();
-    let deadline = Instant::now() + Duration::from_millis(500);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                println!(
-                    "LAUNCHER_REAPED signal={} code={}",
-                    status.signal().unwrap_or(0),
-                    status.code().unwrap_or(-1)
-                );
-                break;
-            }
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            _ => {
-                let _ = child.kill();
-                match child.wait() {
-                    Ok(status) => println!(
-                        "LAUNCHER_REAPED signal={} code={}",
-                        status.signal().unwrap_or(0),
-                        status.code().unwrap_or(-1)
-                    ),
-                    Err(error) => println!("LAUNCHER_REAP_FAILED {error}"),
-                }
-                break;
-            }
-        }
-    }
-    *guard = None;
 }
 
 fn render_and_submit(
@@ -343,57 +297,4 @@ fn apply_winit_event(state: &mut AlboxState, event: WinitEvent, start: Option<&I
         WinitEvent::Focus(true) => state.set_host_focus_gate(Some(true)),
         _ => {}
     }
-}
-
-fn spawn_launcher(
-    runtime: &RuntimeDir,
-    socket_name: &str,
-    display: &Display<AlboxState>,
-    state: &mut AlboxState,
-) -> Option<Child> {
-    let program = env::var_os("ALBOX_LAUNCHER").or_else(|| env::var_os("ALBOX_KIOSK_LAUNCHER"))?;
-    let mut args = env::var_os("ALBOX_LAUNCHER_ARGS")
-        .map(|value| shell_words(&value))
-        .unwrap_or_default();
-    let runtime_path = runtime.path();
-    let (client_stream, child_stream) = UnixStream::pair().expect("launcher socket pair");
-    use std::os::fd::IntoRawFd;
-    let child_fd = child_stream.into_raw_fd();
-    args.insert(0, program);
-    let child = unsafe {
-        Command::new(&args[0])
-            .args(&args[1..])
-            .env("XDG_RUNTIME_DIR", runtime_path)
-            .env("WAYLAND_DISPLAY", socket_name)
-            .env("WAYLAND_SOCKET", "3")
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .pre_exec(move || {
-                if child_fd != 3 {
-                    if dup2(child_fd, 3) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    close(child_fd);
-                }
-                Ok(())
-            })
-            .spawn()
-            .expect("spawn launcher")
-    };
-    let client = display
-        .handle()
-        .insert_client(client_stream, Arc::new(state.client_state()))
-        .expect("insert launcher client");
-    state.trust_launcher(client.id());
-    println!("LAUNCHER_SPAWNED pid={}", child.id());
-    Some(child)
-}
-
-fn shell_words(value: &OsString) -> Vec<OsString> {
-    value
-        .to_string_lossy()
-        .split_whitespace()
-        .map(OsString::from)
-        .collect()
 }

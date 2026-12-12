@@ -98,12 +98,21 @@ exec "$launcher"
 EOF
 chmod 700 "$wrapper"
 
+cat >"$runtime/compositor.toml" <<EOF
+[[apps]]
+role = "launcher"
+command = "$wrapper"
+restart = "always"
+EOF
+unset ALBOX_LAUNCHER ALBOX_KIOSK_LAUNCHER ALBOX_BOARD_CLIENT ALBOX_TRUST_FIRST_CLIENT ALBOX_LAUNCHER_ARGS
+export ALBOX_COMPOSITOR_CONFIG="$runtime/compositor.toml"
+
 if [ -n "${DISPLAY:-}" ]; then
   env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET XDG_RUNTIME_DIR="$runtime" \
-    ALBOX_HOST_KEY_FD=9 ALBOX_LAUNCHER="$wrapper" "$compositor_bin" >"$compositor_log" 2>&1 &
+    ALBOX_HOST_KEY_FD=9 "$compositor_bin" >"$compositor_log" 2>&1 &
 else
   env -u WAYLAND_SOCKET XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY="$parent_socket" \
-    ALBOX_HOST_KEY_FD=9 ALBOX_LAUNCHER="$wrapper" "$compositor_bin" >"$compositor_log" 2>&1 &
+    ALBOX_HOST_KEY_FD=9 "$compositor_bin" >"$compositor_log" 2>&1 &
 fi
 compositor_pid=$!
 

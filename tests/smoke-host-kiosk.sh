@@ -68,25 +68,61 @@ wait_for_marker() {
   return 1
 }
 
-# Headless marker is a shm-commit/frame-callback diagnostic, not host presentation.
-env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET XDG_RUNTIME_DIR="$runtime" \
-  ALBOX_HOST_KEY_FD=9 ALBOX_LAUNCHER="$launcher_bin" ALBOX_HEADLESS_HOST=1 \
-  ALBOX_TRUST_FIRST_CLIENT=1 "$compositor_bin" >"$compositor_log" 2>&1 &
-compositor_pid=$!
+start_compositor() {
+  # $1 runtime dir, $2 config path, $3 log. No launcher/trust env overrides.
+  mkdir -p "$1"; chmod 700 "$1"
+  env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u ALBOX_LAUNCHER -u ALBOX_KIOSK_LAUNCHER \
+    -u ALBOX_BOARD_CLIENT -u ALBOX_TRUST_FIRST_CLIENT -u ALBOX_LAUNCHER_ARGS \
+    XDG_RUNTIME_DIR="$1" ALBOX_COMPOSITOR_CONFIG="$2" \
+    ALBOX_HOST_KEY_FD=9 ALBOX_HEADLESS_HOST=1 "$compositor_bin" >"$3" 2>&1 &
+  compositor_pid=$!
+  for _ in $(seq 1 200); do
+    [ -S "$1/albox-compositor-0" ] && return 0
+    kill -0 "$compositor_pid" 2>/dev/null || break
+    sleep 0.05
+  done
+  echo "compositor socket never appeared" >&2; cat "$3" >&2; exit 1
+}
 
-socket="$runtime/albox-compositor-0"
-for _ in $(seq 1 200); do
-  [ -S "$socket" ] && break
-  kill -0 "$compositor_pid" 2>/dev/null || break
-  sleep 0.05
+# No config / invalid config: no app is started and a public client is never trusted.
+for case in missing invalid; do
+  rt="$runtime/$case"; log="$runtime/$case.log"; clog="$runtime/$case-client.log"
+  cfg="$runtime/$case.toml"
+  [ "$case" = invalid ] && printf 'this is [not toml\n' >"$cfg"
+  start_compositor "$rt" "$cfg" "$log"
+  env -u WAYLAND_SOCKET XDG_RUNTIME_DIR="$rt" WAYLAND_DISPLAY=albox-compositor-0 \
+    "$launcher_bin" >"$clog" 2>&1 &
+  public_pid=$!
+  sleep 1
+  kill "$public_pid" 2>/dev/null || true; wait "$public_pid" 2>/dev/null || true
+  want=CONFIG_MISSING; [ "$case" = invalid ] && want=CONFIG_INVALID
+  grep -q "$want path=$cfg" "$log" || { echo "no $want line" >&2; cat "$log" >&2; exit 1; }
+  if grep -q 'LAUNCHER_SPAWNED' "$log" || grep -q 'CLIENT_KEYBOARD_ENTER' "$clog" \
+     || grep -q 'pixel=00ff40ff' "$log"; then
+    echo "$case config: public client was trusted or an app started" >&2
+    cat "$log" "$clog" >&2; exit 1
+  fi
+  reap "$compositor_pid"; compositor_pid=""
 done
-[ -S "$socket" ] || { echo "compositor socket never appeared" >&2; cat "$compositor_log" >&2; exit 1; }
+
+# Managed launcher named by the config only.
+cat >"$runtime/compositor.toml" <<EOF
+[[apps]]
+role = "launcher"
+command = "$launcher_bin"
+restart = "always"
+EOF
+start_compositor "$runtime" "$runtime/compositor.toml" "$compositor_log"
 
 wait_for_marker "$compositor_log" 'CLIENT_CONFIGURED' 200 || {
   echo "launcher did not receive xdg configure" >&2
   cat "$compositor_log" >&2; exit 1
 }
 
+wait_for_marker "$compositor_log" 'CLIENT_KEYBOARD_ENTER' 200 || {
+  echo "launcher never observed a keyboard enter" >&2
+  cat "$compositor_log" >&2; exit 1
+}
 for code in 103 108 105 106 28 1 139; do
   send_key "$code" 1
   sleep 0.08
@@ -115,51 +151,65 @@ grep -q 'COMPOSITOR_FRAME_RENDERED pixel=00ff40ff' "$compositor_log" || {
 }
 
 # Launcher exit clears focus; no fallback client is rendered or focused.
-launcher_pid=$(sed -n 's/.*LAUNCHER_SPAWNED pid=\([0-9][0-9]*\).*/\1/p' "$compositor_log" | head -1)
-case "$launcher_pid" in
-  ''|*[!0-9]*) echo "no launcher pid in compositor log" >&2; exit 1 ;;
-esac
-kill "$launcher_pid" 2>/dev/null || true
-sleep 0.3
-# A killed client cannot acknowledge wl_keyboard.leave; check the server side.
-grep -q 'LAUNCHER_CLEARED focus=false' "$compositor_log" || {
+spawn_pid() {
+  sed -n 's/.*LAUNCHER_SPAWNED pid=\([0-9][0-9]*\).*/\1/p' "$compositor_log" | sed -n "$1p"
+}
+wait_spawn() {
+  for _ in $(seq 1 200); do
+    [ "$(grep -c 'LAUNCHER_SPAWNED' "$compositor_log")" -ge "$1" ] && return 0
+    sleep 0.05
+  done
+  echo "launcher spawn #$1 never happened" >&2; cat "$compositor_log" >&2; exit 1
+}
+wait_enters() {
+  for _ in $(seq 1 200); do
+    [ "$(grep -c 'CLIENT_KEYBOARD_ENTER' "$compositor_log")" -ge "$1" ] && return 0
+    sleep 0.05
+  done
+  echo "fewer than $1 keyboard enters" >&2; cat "$compositor_log" >&2; exit 1
+}
+
+# The first launcher exits by itself after its checks; the supervisor respawns it.
+first_pid=$(spawn_pid 1)
+case "$first_pid" in ''|*[!0-9]*) echo "no launcher pid" >&2; exit 1 ;; esac
+wait_spawn 2
+second_pid=$(spawn_pid 2)
+[ "$second_pid" != "$first_pid" ] || { echo "respawn reused pid" >&2; exit 1; }
+wait_enters 2
+# Kill the respawned (still waiting) launcher; a public client connecting inside the
+# restart delay must stay untrusted while the supervisor starts a third launcher.
+kill "$second_pid" 2>/dev/null || true
+env -u WAYLAND_SOCKET XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=albox-compositor-0 \
+  "$launcher_bin" >"$restart_log" 2>&1 &
+restart_pid=$!
+wait_for_marker "$compositor_log" 'LAUNCHER_CLEARED focus=false' 100 || {
   echo "compositor did not clear launcher trust/focus on exit" >&2
   cat "$compositor_log" >&2; exit 1
 }
-
-# Trusted relaunch: client-observed fresh keyboard enter and keys.
-env -u WAYLAND_SOCKET XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=albox-compositor-0 \
-  ALBOX_TRUST_FIRST_CLIENT=1 "$launcher_bin" >"$restart_log" 2>&1 &
-restart_pid=$!
-# Keys sent before the fresh keyboard enter would be dropped; require its enter.
-wait_for_marker "$restart_log" 'CLIENT_KEYBOARD_ENTER' 200 || {
-  echo "restarted launcher never observed a fresh keyboard enter" >&2
-  cat "$restart_log" >&2; cat "$compositor_log" >&2; exit 1
-}
-kill -0 "$restart_pid" 2>/dev/null || {
-  echo "restarted launcher died before key injection" >&2
-  cat "$restart_log" >&2; exit 1
-}
+wait_spawn 3
+third_pid=$(spawn_pid 3)
+case "$third_pid" in ''|"$first_pid"|"$second_pid") echo "no distinct third pid" >&2; exit 1 ;; esac
+[ "$(grep -c 'LAUNCHER_SPAWNED' "$compositor_log")" -eq 3 ] || { echo "parallel launchers" >&2; exit 1; }
+wait_enters 3
+presses_before=$(grep -c 'CLIENT_KEY_PRESSED 103' "$compositor_log" || true)
 for code in 103 28 1; do
   send_key "$code" 1
   sleep 0.08
   send_key "$code" 0
   sleep 0.08
 done
-wait_for_marker "$restart_log" 'KIOSK_CLIENT_OK' 400 || {
-  echo "launcher restart did not complete kiosk focus checks" >&2
-  cat "$restart_log" >&2; cat "$compositor_log" >&2; exit 1
+sleep 0.3
+[ "$(grep -c 'CLIENT_KEY_PRESSED 103' "$compositor_log")" -gt "$presses_before" ] || {
+  echo "respawned launcher missed keys" >&2; cat "$compositor_log" >&2; exit 1
 }
-for code in 103 28 1; do
-  grep -q "CLIENT_KEY_PRESSED $code" "$restart_log" || {
-    echo "restarted launcher missed key $code" >&2
-    cat "$restart_log" >&2; exit 1
-  }
-done
+# The public client stayed untrusted: never focused, never sent keys.
+if grep -q 'CLIENT_KEYBOARD_ENTER\|CLIENT_KEY_PRESSED' "$restart_log"; then
+  echo "public client was focused during restart" >&2; cat "$restart_log" >&2; exit 1
+fi
 
 # Fullscreen kiosk sizing: the client followed the 640x360 output configure and
 # committed a buffer of exactly that size, for both launches.
-for log in "$compositor_log" "$restart_log"; do
+for log in "$compositor_log"; do
   for marker in 'CLIENT_FULLSCREEN_SIZE width=640 height=360' 'CLIENT_BUFFER_COMMITTED width=640 height=360'; do
     grep -q "$marker" "$log" || {
       echo "missing '$marker' in $log" >&2

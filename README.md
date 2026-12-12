@@ -189,3 +189,25 @@ Activation marks the seat active and restores launcher focus only after DRM and
 the vblank notifier are re-established. `smoke-drm.sh` judges post-resume keys
 only after the client logs `BOARD_EGL_CLIENT_POST_REACQUIRE_ARM`. No board run
 has been done for this commit: board proof is unverified.
+
+## App-start config
+
+The compositor starts and trusts the kiosk launcher named by `/etc/albox/compositor.toml`
+(override the path with `ALBOX_COMPOSITOR_CONFIG`):
+
+```toml
+[[apps]]
+role = "launcher"            # only "launcher"; zero or one [[apps]] entry
+command = "/usr/bin/albox-launcher"   # absolute path, no shell
+args = []
+restart = "always"           # the only policy: respawn after 250ms..5s backoff (reset after 30s healthy)
+[apps.env]
+ALBOX_DATA_ROOT = "/path"
+```
+
+The child gets a fresh socketpair on fd 3; `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY` and
+`WAYLAND_SOCKET` are forced last. It is spawned after the output and Wayland socket are ready.
+A missing file logs `CONFIG_MISSING path=...`, an invalid one `CONFIG_INVALID path=... reason=...`;
+in both cases no app is started and the compositor stays up. `ALBOX_LAUNCHER`/`ALBOX_KIOSK_LAUNCHER`
+(host) and `ALBOX_BOARD_CLIENT` (DRM) override the program. Public-socket clients are never trusted;
+`ALBOX_TRUST_FIRST_CLIENT` is a host test shortcut that is ignored when a launcher is managed.

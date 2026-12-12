@@ -1,9 +1,5 @@
 use std::cell::RefCell;
-use std::os::fd::IntoRawFd;
-use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +16,7 @@ use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::Display;
 
 use super::drm::DrmBoard;
+use crate::launcher::{self, Supervisor, SOCKET_NAME};
 
 pub struct SessionLifetime {
     pub session: LibSeatSession,
@@ -68,7 +65,7 @@ pub fn run(shared: SharedState) -> Result<(), String> {
 
     let display: Display<AlboxState> = Display::new().map_err(|e| format!("display: {e}"))?;
     let listener =
-        smithay::wayland::socket::ListeningSocketSource::with_name("albox-compositor-0")
+        smithay::wayland::socket::ListeningSocketSource::with_name(SOCKET_NAME)
             .map_err(|e| format!("wayland socket: {e}"))?;
 
     let mut event_loop: EventLoop<'static, BoardState> =
@@ -86,6 +83,10 @@ pub fn run(shared: SharedState) -> Result<(), String> {
         handle: handle.clone(),
         drm_generation: 1,
         flip_id: 0,
+        launcher: Supervisor::new(
+            launcher::load(&["ALBOX_BOARD_CLIENT"]),
+            std::path::Path::new(&std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default()),
+        ),
     };
     let (drm, notifier) =
         DrmBoard::new(&card, drm_fd, &mut state.albox, &state.display.handle(), 0)?;
@@ -95,7 +96,7 @@ pub fn run(shared: SharedState) -> Result<(), String> {
     register_drm_notifier(&handle, notifier, state.drm_generation)
         .map_err(|e| format!("initial drm notifier: {e}"))?;
 
-    spawn_board_client(&listener, &mut state.display, &mut state.albox);
+    state.launcher.tick(&mut state.display.handle(), &mut state.albox);
 
     let session = RefCell::new(sessions.session.clone());
     let card_for_resume = card.clone();
@@ -206,13 +207,11 @@ pub fn run(shared: SharedState) -> Result<(), String> {
     event_loop
         .handle()
         .insert_source(listener, |stream, _, state| {
-            if let Ok(client) = state
+            // Public-socket clients are never trusted; only the supervised launcher is.
+            let _ = state
                 .display
                 .handle()
-                .insert_client(stream, Arc::new(state.albox.client_state()))
-            {
-                state.albox.trust_launcher(client.id());
-            }
+                .insert_client(stream, Arc::new(state.albox.client_state()));
         })
         .map_err(|e| format!("wayland source: {e}"))?;
 
@@ -224,6 +223,7 @@ pub fn run(shared: SharedState) -> Result<(), String> {
                 let _ = state.display.dispatch_clients(&mut state.albox);
                 let _ = state.display.flush_clients();
                 state.albox.drain_disconnects();
+                state.launcher.tick(&mut state.display.handle(), &mut state.albox);
                 if state.active {
                     if let Some(drm) = state.drm.as_mut() {
                         if let Err(error) = drm.render_and_queue(&mut state.albox) {
@@ -284,52 +284,6 @@ fn register_drm_notifier(
     Ok(())
 }
 
-fn spawn_board_client(
-    _listener: &smithay::wayland::socket::ListeningSocketSource,
-    display: &mut Display<AlboxState>,
-    state: &mut AlboxState,
-) {
-    let Ok(program) = std::env::var("ALBOX_BOARD_CLIENT") else {
-        return;
-    };
-    let (client_stream, child_stream) = match UnixStream::pair() {
-        Ok(pair) => pair,
-        Err(error) => {
-            eprintln!("BOARD_CLIENT_SOCKET_FAILED {error}");
-            return;
-        }
-    };
-    let child_fd = child_stream.into_raw_fd();
-    let child = unsafe {
-        Command::new(&program)
-            .env("WAYLAND_SOCKET", "3")
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .pre_exec(move || {
-                extern "C" {
-                    fn dup2(oldfd: i32, newfd: i32) -> i32;
-                }
-                dup2(child_fd, 3);
-                Ok(())
-            })
-            .spawn()
-    };
-    match child {
-        Ok(child) => {
-            Box::leak(Box::new(child));
-            if let Ok(client) = display
-                .handle()
-                .insert_client(client_stream, Arc::new(state.client_state()))
-            {
-                state.trust_launcher(client.id());
-                println!("BOARD_CLIENT_TRUSTED program={program}");
-            }
-        }
-        Err(error) => eprintln!("BOARD_CLIENT_SPAWN_FAILED {error}"),
-    }
-}
-
 struct BoardState {
     albox: AlboxState,
     display: Display<AlboxState>,
@@ -342,6 +296,7 @@ struct BoardState {
     handle: LoopHandle<'static, BoardState>,
     drm_generation: u64,
     flip_id: u64,
+    launcher: Supervisor,
 }
 
 impl BoardState {

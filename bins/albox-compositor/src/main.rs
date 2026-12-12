@@ -1,5 +1,7 @@
 #[cfg(any(feature = "host", feature = "drm"))]
 mod backend;
+#[cfg(any(feature = "host", feature = "drm"))]
+mod launcher;
 
 fn main() {
     let host = cfg!(feature = "host");
