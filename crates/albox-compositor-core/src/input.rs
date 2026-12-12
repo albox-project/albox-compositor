@@ -79,3 +79,23 @@ pub fn dispatch_evdev_key(
     );
     true
 }
+
+/// Smithay's libinput backend reports XKB keycodes (evdev + 8).
+pub fn xkb_to_evdev(xkb_code: u32) -> Option<u32> {
+    xkb_code.checked_sub(8)
+}
+
+#[cfg(test)]
+mod xkb_tests {
+    use super::*;
+
+    #[test]
+    fn xkb_remote_codes_map_to_routed_evdev_codes() {
+        assert_eq!(xkb_to_evdev(111), Some(EVDEV_UP));
+        assert_eq!(xkb_to_evdev(36), Some(EVDEV_ENTER));
+        assert_eq!(xkb_to_evdev(9), Some(EVDEV_BACK));
+        assert_eq!(xkb_to_evdev(3), None);
+        assert!(is_routed_key(xkb_to_evdev(111).unwrap()));
+        assert_eq!(xkb_to_evdev(111).unwrap() + 8, 111);
+    }
+}

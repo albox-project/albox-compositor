@@ -127,6 +127,14 @@ pub struct AlboxState {
     pub launcher_focus_serial: Option<Serial>,
     pub disconnects: Arc<std::sync::Mutex<Vec<ClientId>>>,
     pub kiosk_mode: bool,
+    #[cfg(feature = "drm")]
+    pub dmabuf_state: Option<smithay::wayland::dmabuf::DmabufState>,
+    #[cfg(feature = "drm")]
+    pub dmabuf_global: Option<smithay::wayland::dmabuf::DmabufGlobal>,
+    #[cfg(feature = "drm")]
+    pub supported_dmabuf_formats: smithay::backend::allocator::format::FormatSet,
+    #[cfg(feature = "drm")]
+    pub feedback_device: Option<(std::path::PathBuf, u64)>,
 }
 
 impl AlboxState {
@@ -178,7 +186,51 @@ impl AlboxState {
             launcher_focus_serial: None,
             disconnects: Arc::new(std::sync::Mutex::new(Vec::new())),
             kiosk_mode: false,
+            #[cfg(feature = "drm")]
+            dmabuf_state: None,
+            #[cfg(feature = "drm")]
+            dmabuf_global: None,
+            #[cfg(feature = "drm")]
+            supported_dmabuf_formats: smithay::backend::allocator::format::FormatSet::default(),
+            #[cfg(feature = "drm")]
+            feedback_device: None,
         }
+    }
+
+    #[cfg(feature = "drm")]
+    pub fn init_dmabuf(
+        &mut self,
+        dh: &DisplayHandle,
+        formats: smithay::backend::allocator::format::FormatSet,
+        device_path: &std::path::Path,
+        device_id: u64,
+    ) -> Result<(), String> {
+        use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufState};
+        if !device_path.exists() {
+            return Err(format!("dmabuf feedback device missing: {}", device_path.display()));
+        }
+        self.supported_dmabuf_formats = formats.clone();
+        let feedback = DmabufFeedbackBuilder::new(device_id, formats)
+            .build()
+            .map_err(|error| format!("dmabuf feedback: {error}"))?;
+        if self.dmabuf_state.is_none() {
+            let mut dmabuf_state = DmabufState::new();
+            let global = dmabuf_state.create_global_with_default_feedback::<Self>(dh, &feedback);
+            self.dmabuf_state = Some(dmabuf_state);
+            self.dmabuf_global = Some(global);
+        } else if let (Some(state), Some(global)) =
+            (self.dmabuf_state.as_ref(), self.dmabuf_global.as_ref())
+        {
+            state.set_default_feedback(global, &feedback);
+        }
+        self.feedback_device = Some((device_path.to_path_buf(), device_id));
+        println!(
+            "BOARD_DMABUF_FEEDBACK device={} dev_t={} formats={} bound_version=5",
+            device_path.display(),
+            device_id,
+            self.supported_dmabuf_formats.iter().count()
+        );
+        Ok(())
     }
 
     pub fn client_state(&self) -> crate::protocols::ClientState {
@@ -340,6 +392,33 @@ impl AlboxState {
             self.shared.record("frame");
         }
         sent
+    }
+
+    pub fn present_frame(&mut self, time: u32) -> usize {
+        let mut sent = 0;
+        for surface in self.mapped_surfaces() {
+            sent += crate::protocols::send_frames_surface_tree(&surface, time);
+        }
+        if sent > 0 {
+            self.frame_time = time;
+            self.events.push("frame".into());
+            self.shared.record("frame");
+        }
+        sent
+    }
+
+    pub fn configure_output(&mut self, size: (u32, u32), refresh: u32) {
+        let mode = Mode {
+            size: (size.0 as i32, size.1 as i32).into(),
+            refresh: refresh as i32,
+        };
+        self.output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            Some(Scale::Integer(1)),
+            None,
+        );
+        self.output.set_preferred(mode);
     }
 }
 

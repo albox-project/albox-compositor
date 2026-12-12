@@ -7,12 +7,21 @@ license = "Unlicense"
 
 [features]
 default = []
-host = ["albox-compositor-core/host"]
+host = ["albox-compositor-core/host", "smithay/backend_winit"]
+drm = [
+    "albox-compositor-core/drm",
+    "smithay/backend_drm",
+    "smithay/backend_gbm",
+    "smithay/backend_egl",
+    "smithay/renderer_gl",
+    "smithay/backend_udev",
+    "smithay/backend_libinput",
+    "smithay/backend_session_libseat",
+]
 
 [[bin]]
 name = "albox-compositor"
 path = "src/main.rs"
-required-features = ["host"]
 
 [dependencies]
 albox-compositor-core.workspace = true

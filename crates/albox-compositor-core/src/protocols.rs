@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 use smithay::delegate_compositor;
 use smithay::delegate_output;
 use smithay::delegate_seat;
+#[cfg(feature = "drm")]
+use smithay::delegate_dmabuf;
 use smithay::delegate_shm;
 use smithay::delegate_xdg_shell;
 use smithay::input::{Seat, SeatHandler, SeatState};
@@ -60,6 +62,11 @@ impl CompositorHandler for AlboxState {
                 .as_ref()
                 .is_some_and(|b| matches!(b, smithay::wayland::compositor::BufferAssignment::NewBuffer(_)))
         });
+        let trusted = self
+            .shell
+            .trusted_identity()
+            .map(|identity| identity.matches_surface(surface))
+            .unwrap_or(false);
         if mapped && !self.mapped.iter().any(|existing| existing == surface) {
             self.mapped.push(surface.clone());
         }
@@ -70,6 +77,9 @@ impl CompositorHandler for AlboxState {
             let was_mapped = self.mapped.iter().any(|existing| existing == surface);
             self.mapped.retain(|existing| existing != surface);
             if was_mapped {
+                if trusted {
+                    self.shared.record("launcher_buffer_unmapped");
+                }
                 self.revoke_surface(surface);
             }
         }
@@ -166,3 +176,44 @@ delegate_shm!(AlboxState);
 delegate_xdg_shell!(AlboxState);
 delegate_seat!(AlboxState);
 delegate_output!(AlboxState);
+
+#[cfg(feature = "drm")]
+impl smithay::wayland::dmabuf::DmabufHandler for AlboxState {
+    fn dmabuf_state(&mut self) -> &mut smithay::wayland::dmabuf::DmabufState {
+        self.dmabuf_state
+            .as_mut()
+            .expect("drm backend has dmabuf state")
+    }
+
+    fn dmabuf_imported(
+        &mut self,
+        _global: &smithay::wayland::dmabuf::DmabufGlobal,
+        dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
+        notifier: smithay::wayland::dmabuf::ImportNotifier,
+    ) {
+        use smithay::backend::allocator::Buffer;
+        let format = dmabuf.format();
+        if !self.supported_dmabuf_formats.contains(&format) {
+            eprintln!(
+                "BOARD_DMABUF_IMPORT_REJECTED code={:?} modifier={:?}",
+                format.code, format.modifier
+            );
+            self.shared
+                .record(format!("dmabuf_rejected:{:?}:{:?}", format.code, format.modifier));
+            notifier.failed();
+            return;
+        }
+        println!(
+            "BOARD_DMABUF_IMPORT_ACCEPTED code={:?} modifier={:?}",
+            format.code, format.modifier
+        );
+        self.shared.record(format!(
+            "dmabuf_accepted:{:?}:{:?}",
+            format.code, format.modifier
+        ));
+        let _ = notifier.successful::<Self>();
+    }
+}
+
+#[cfg(feature = "drm")]
+delegate_dmabuf!(AlboxState);

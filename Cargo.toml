@@ -14,7 +14,6 @@ calloop = "0.14.0"
 smithay = { version = "=0.7.0", default-features = false, features = [
     "wayland_frontend",
     "renderer_test",
-    "backend_winit",
 ] }
 wayland-client = "0.31.10"
 wayland-protocols = { version = "0.32.8", features = ["client", "unstable"] }
