@@ -1,0 +1,21 @@
+[workspace]
+members = ["crates/albox-compositor-core", "bins/albox-compositor", "tests"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80.1"
+license = "Unlicense"
+
+[workspace.dependencies]
+albox-compositor-core = { path = "crates/albox-compositor-core" }
+calloop = "0.14.0"
+smithay = { version = "=0.7.0", default-features = false, features = [
+    "wayland_frontend",
+    "renderer_test",
+    "backend_winit",
+] }
+wayland-client = "0.31.10"
+wayland-protocols = { version = "0.32.8", features = ["client", "unstable"] }
+tempfile = "3.0"

@@ -1,0 +1,135 @@
+use smithay::delegate_compositor;
+use smithay::delegate_output;
+use smithay::delegate_seat;
+use smithay::delegate_shm;
+use smithay::delegate_xdg_shell;
+use smithay::input::{Seat, SeatHandler, SeatState};
+use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
+use smithay::reexports::wayland_server::protocol::{wl_seat::WlSeat, wl_surface::WlSurface};
+use smithay::reexports::wayland_server::Client;
+use smithay::wayland::buffer::BufferHandler;
+use smithay::wayland::compositor::{
+    with_surface_tree_downward, CompositorClientState, CompositorHandler, CompositorState,
+    SurfaceAttributes, TraversalAction,
+};
+use smithay::wayland::shell::xdg::{
+    PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+};
+use smithay::wayland::shm::{ShmHandler, ShmState};
+use smithay::utils::Serial;
+
+use crate::state::AlboxState;
+
+#[derive(Default)]
+pub struct ClientState {
+    pub compositor_state: CompositorClientState,
+}
+
+impl ClientData for ClientState {
+    fn initialized(&self, _client_id: ClientId) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+impl BufferHandler for AlboxState {
+    fn buffer_destroyed(&mut self, _buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer) {
+        self.events.push("buffer_destroyed".into());
+    }
+}
+
+impl CompositorHandler for AlboxState {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor_state
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client.get_data::<ClientState>().unwrap().compositor_state
+    }
+
+    fn commit(&mut self, surface: &WlSurface) {
+        let mapped = smithay::wayland::compositor::with_states(surface, |states| {
+            states
+                .cached_state
+                .get::<SurfaceAttributes>()
+                .current()
+                .buffer
+                .is_some()
+        });
+        if mapped && !self.mapped.iter().any(|existing| existing == surface) {
+            self.mapped.push(surface.clone());
+        }
+        if !mapped {
+            self.mapped.retain(|existing| existing != surface);
+        }
+        self.sample_pixel = crate::state::sample_surface_pixel(surface);
+        smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
+        self.events.push("commit".into());
+    }
+}
+
+impl ShmHandler for AlboxState {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm_state
+    }
+}
+
+impl XdgShellHandler for AlboxState {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.xdg_shell_state
+    }
+
+    fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        self.events.push("new_toplevel".into());
+        surface.send_configure();
+    }
+
+    fn new_popup(&mut self, _surface: PopupSurface, _positioner: PositionerState) {}
+
+    fn grab(&mut self, _surface: PopupSurface, _seat: WlSeat, _serial: Serial) {}
+
+    fn reposition_request(&mut self, _surface: PopupSurface, _positioner: PositionerState, _token: u32) {}
+}
+
+impl SeatHandler for AlboxState {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<Self> {
+        &mut self.seat_state
+    }
+
+    fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}
+    fn cursor_image(&mut self, _seat: &Seat<Self>, _image: smithay::input::pointer::CursorImageStatus) {}
+}
+
+impl smithay::wayland::output::OutputHandler for AlboxState {}
+
+pub fn send_frames_surface_tree(surface: &WlSurface, time: u32) -> usize {
+    let mut sent = 0usize;
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, &()| TraversalAction::DoChildren(()),
+        |_surface, states, &()| {
+            let callbacks: Vec<_> = states
+                .cached_state
+                .get::<SurfaceAttributes>()
+                .current()
+                .frame_callbacks
+                .drain(..)
+                .collect();
+            sent += callbacks.len();
+            for callback in callbacks {
+                callback.done(time);
+            }
+        },
+        |_, _, &()| true,
+    );
+    sent
+}
+
+delegate_compositor!(AlboxState);
+delegate_shm!(AlboxState);
+delegate_xdg_shell!(AlboxState);
+delegate_seat!(AlboxState);
+delegate_output!(AlboxState);

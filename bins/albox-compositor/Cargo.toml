@@ -1,0 +1,20 @@
+[package]
+name = "albox-compositor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Unlicense"
+
+[features]
+default = []
+host = ["albox-compositor-core/host"]
+
+[[bin]]
+name = "albox-compositor"
+path = "src/main.rs"
+required-features = ["host"]
+
+[dependencies]
+albox-compositor-core.workspace = true
+calloop.workspace = true
+smithay.workspace = true
