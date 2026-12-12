@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,11 +31,23 @@ extern "C" {
 }
 const F_SETFD: i32 = 2;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestartPolicy {
+    #[default]
+    Always,
+    Never,
+    OnFailure,
+}
+
+/// One program to start. Entry 0 of the config is the kiosk app (fd-3 trusted client);
+/// later entries are helpers that connect over the public socket and are never trusted.
 #[derive(Debug, Clone, PartialEq)]
-pub struct LauncherSpec {
+pub struct AppSpec {
     pub program: OsString,
     pub args: Vec<OsString>,
     pub env: BTreeMap<String, String>,
+    pub restart: RestartPolicy,
 }
 
 #[derive(Deserialize)]
@@ -48,101 +60,99 @@ struct ConfigFile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct App {
-    role: String,
     command: String,
     #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
-    restart: Option<String>,
+    #[serde(default)]
+    restart: RestartPolicy,
 }
 
-/// Parses the config text. `Ok(None)` means a valid file that names no app.
-pub fn parse(text: &str) -> Result<Option<LauncherSpec>, String> {
+/// Parses the config text into the ordered app list (zero or more entries).
+pub fn parse(text: &str) -> Result<Vec<AppSpec>, String> {
     let file: ConfigFile = toml::from_str(text).map_err(|e| e.to_string().replace('\n', " "))?;
-    let mut apps = file.apps.into_iter();
-    let Some(app) = apps.next() else {
-        return Ok(None);
-    };
-    if apps.next().is_some() {
-        return Err("only one [[apps]] entry is supported".into());
-    }
-    if app.role != "launcher" {
-        return Err(format!("unsupported role {:?} (only \"launcher\")", app.role));
-    }
-    if !Path::new(&app.command).is_absolute() {
-        return Err(format!("command {:?} must be an absolute path", app.command));
-    }
-    if app.restart.as_deref().is_some_and(|r| r != "always") {
-        return Err("restart must be \"always\"".into());
-    }
-    if let Some(key) = app
-        .env
-        .keys()
-        .find(|k| k.is_empty() || k.contains(['=', '\0']))
-    {
-        return Err(format!("invalid env name {key:?}"));
-    }
-    Ok(Some(LauncherSpec {
-        program: app.command.into(),
-        args: app.args.into_iter().map(OsString::from).collect(),
-        env: app.env,
-    }))
+    file.apps
+        .into_iter()
+        .map(|app| {
+            if !Path::new(&app.command).is_absolute() {
+                return Err(format!("command {:?} must be an absolute path", app.command));
+            }
+            if let Some(key) = app.env.keys().find(|k| k.is_empty() || k.contains(['=', '\0'])) {
+                return Err(format!("invalid env name {key:?}"));
+            }
+            Ok(AppSpec {
+                program: app.command.into(),
+                args: app.args.into_iter().map(OsString::from).collect(),
+                env: app.env,
+                restart: app.restart,
+            })
+        })
+        .collect()
 }
 
-/// Loads the config and applies the environment program override.
-/// `override_vars` are tried in order; the first set one wins over the file's command.
-pub fn load(override_vars: &[&str]) -> Option<LauncherSpec> {
+/// Loads the config and applies the environment program override to entry 0.
+/// `override_vars` are tried in order; the first set one wins over entry 0's command.
+pub fn load(override_vars: &[&str]) -> Vec<AppSpec> {
     let path = env::var_os(CONFIG_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG));
     let file = match std::fs::read_to_string(&path) {
-        Ok(text) => match parse(&text) {
-            Ok(spec) => spec,
-            Err(reason) => {
-                eprintln!("CONFIG_INVALID path={} reason={reason}", path.display());
-                None
-            }
-        },
+        Ok(text) => parse(&text).unwrap_or_else(|reason| {
+            eprintln!("CONFIG_INVALID path={} reason={reason}", path.display());
+            Vec::new()
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             eprintln!("CONFIG_MISSING path={}", path.display());
-            None
+            Vec::new()
         }
         Err(e) => {
             eprintln!("CONFIG_INVALID path={} reason={e}", path.display());
-            None
+            Vec::new()
         }
     };
     let override_var = override_vars.iter().find_map(|v| env::var_os(v).map(|p| (*v, p)));
-    let args_var = env::var_os("ALBOX_LAUNCHER_ARGS");
-    let spec = resolve(file, override_var.clone(), args_var);
-    match (&spec, override_var) {
-        (Some(s), Some((var, _))) => println!("LAUNCHER_CONFIG source=env:{var} program={:?}", s.program),
-        (Some(s), None) => println!("LAUNCHER_CONFIG source={} program={:?}", path.display(), s.program),
-        (None, _) => println!("LAUNCHER_CONFIG none"),
+    let source = match &override_var {
+        Some((var, _)) => format!("env:{var}"),
+        None => path.display().to_string(),
+    };
+    let apps = resolve(file, override_var.map(|(_, p)| p), env::var_os("ALBOX_LAUNCHER_ARGS"));
+    if apps.is_empty() {
+        println!("LAUNCHER_CONFIG none");
     }
-    spec
+    for (index, app) in apps.iter().enumerate() {
+        println!("LAUNCHER_CONFIG source={source} index={index} program={:?}", app.program);
+    }
+    apps
 }
 
-fn resolve(
-    file: Option<LauncherSpec>,
-    override_program: Option<(&str, OsString)>,
-    override_args: Option<OsString>,
-) -> Option<LauncherSpec> {
-    let Some((_, program)) = override_program else {
-        return file;
+/// An override replaces only entry 0's program and args (creating entry 0 when the file
+/// has none); entry 0's env/restart and entries 1.. stay as configured.
+fn resolve(mut apps: Vec<AppSpec>, program: Option<OsString>, args: Option<OsString>) -> Vec<AppSpec> {
+    let Some(program) = program else {
+        return apps;
     };
-    Some(LauncherSpec {
-        program,
-        args: override_args
-            .map(|v| v.to_string_lossy().split_whitespace().map(OsString::from).collect())
-            .unwrap_or_default(),
-        env: file.map(|f| f.env).unwrap_or_default(),
-    })
+    let args = args
+        .map(|v| v.to_string_lossy().split_whitespace().map(OsString::from).collect())
+        .unwrap_or_default();
+    match apps.first_mut() {
+        Some(first) => {
+            first.program = program;
+            first.args = args;
+        }
+        None => apps.push(AppSpec {
+            program,
+            args,
+            env: BTreeMap::new(),
+            restart: RestartPolicy::Always,
+        }),
+    }
+    apps
 }
 
 /// Test-only host shortcut: trust the first public-socket client, but only when no
-/// launcher is managed by the compositor.
+/// app is managed by the compositor.
+#[cfg(feature = "host")]
 pub fn trust_first_client(flag: bool, managed: bool, already_trusted: bool) -> bool {
     flag && !managed && !already_trusted
 }
@@ -152,135 +162,233 @@ pub fn backoff(failures: u32) -> Duration {
     Duration::from_millis(250u64.saturating_mul(1 << failures.min(5))).min(Duration::from_secs(5))
 }
 
-pub struct Supervisor {
-    spec: Option<LauncherSpec>,
-    runtime: PathBuf,
-    pub child: Arc<Mutex<Option<Child>>>,
+/// Whether the restart policy respawns after a termination (`failed`: non-clean exit,
+/// spawn failure or kiosk disconnect).
+fn should_restart(policy: RestartPolicy, failed: bool) -> bool {
+    match policy {
+        RestartPolicy::Always => true,
+        RestartPolicy::Never => false,
+        RestartPolicy::OnFailure => failed,
+    }
+}
+
+/// A child slot shared with the host shutdown watchdog.
+#[derive(Clone)]
+pub struct Handle {
+    index: usize,
+    program: String,
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+struct Entry {
+    spec: AppSpec,
+    handle: Handle,
     started: Instant,
     failures: u32,
     next_spawn: Option<Instant>,
 }
 
+pub struct Supervisor {
+    entries: Vec<Entry>,
+    runtime: PathBuf,
+}
+
 impl Supervisor {
-    pub fn new(spec: Option<LauncherSpec>, runtime: &Path) -> Self {
-        Self {
-            next_spawn: spec.as_ref().map(|_| Instant::now()),
-            spec,
-            runtime: runtime.to_path_buf(),
-            child: Arc::new(Mutex::new(None)),
-            started: Instant::now(),
-            failures: 0,
-        }
+    pub fn new(specs: Vec<AppSpec>, runtime: &Path) -> Self {
+        let entries = specs
+            .into_iter()
+            .enumerate()
+            .map(|(index, spec)| Entry {
+                handle: Handle {
+                    index,
+                    program: spec.program.to_string_lossy().into_owned(),
+                    child: Arc::new(Mutex::new(None)),
+                },
+                spec,
+                started: Instant::now(),
+                failures: 0,
+                next_spawn: Some(Instant::now()),
+            })
+            .collect();
+        Self { entries, runtime: runtime.to_path_buf() }
     }
 
+    #[cfg(feature = "host")]
     pub fn managed(&self) -> bool {
-        self.spec.is_some()
+        !self.entries.is_empty()
     }
 
-    /// Detect exit/disconnect, clear trust, reap, and respawn once the backoff elapsed.
+    #[cfg(feature = "host")]
+    pub fn handles(&self) -> Vec<Handle> {
+        self.entries.iter().map(|e| e.handle.clone()).collect()
+    }
+
+    /// Per entry, in config order: detect exit/disconnect, reap, then apply the restart
+    /// policy and respawn once the backoff elapsed. One entry never affects another.
     pub fn tick(&mut self, display: &mut DisplayHandle, state: &mut AlboxState) {
-        if self.spec.is_none() {
-            return;
+        for index in 0..self.entries.len() {
+            self.tick_entry(index, display, state);
         }
-        let running = self.child.lock().unwrap().is_some();
-        if running {
-            let exited = self
+    }
+
+    fn tick_entry(&mut self, index: usize, display: &mut DisplayHandle, state: &mut AlboxState) {
+        let kiosk = index == 0;
+        let entry = &mut self.entries[index];
+        if entry.handle.child.lock().unwrap().is_some() {
+            let exited = entry
+                .handle
                 .child
                 .lock()
                 .unwrap()
                 .as_mut()
                 .is_some_and(|c| !matches!(c.try_wait(), Ok(None)));
-            if !exited && state.shell.trusted_identity().is_some() {
+            // The kiosk app is alive only while its fd-3 client stays trusted.
+            let disconnected = kiosk && state.shell.trusted_identity().is_none();
+            if !exited && !disconnected {
                 return;
             }
-            if state.shell.trusted_identity().is_some() {
+            if kiosk && state.shell.trusted_identity().is_some() {
                 state.clear_launcher();
                 println!("LAUNCHER_CLEARED focus={}", state.keyboard_focus_is_launcher());
             }
-            reap(&self.child);
-            self.schedule_retry();
+            let status = reap(&entry.handle);
+            let failed = !exited || status.is_none_or(|s| !s.success());
+            if exited {
+                println!(
+                    "APP_EXITED index={index} program={} status={}",
+                    entry.handle.program,
+                    status.map_or("unknown".into(), describe)
+                );
+            } else {
+                eprintln!("APP_DISCONNECTED index={index} program={}", entry.handle.program);
+            }
+            entry.next_spawn = should_restart(entry.spec.restart, failed).then(|| entry.schedule());
         }
         if TERMINATE.load(Ordering::SeqCst) {
             return;
         }
-        if self.next_spawn.is_some_and(|at| Instant::now() >= at) {
-            self.next_spawn = None;
-            self.started = Instant::now();
-            match self.spawn(display, state) {
+        if entry.next_spawn.is_some_and(|at| Instant::now() >= at) {
+            entry.next_spawn = None;
+            entry.started = Instant::now();
+            match spawn(entry, &self.runtime, kiosk, display, state) {
                 Ok(child) => {
-                    println!("LAUNCHER_SPAWNED pid={}", child.id());
-                    *self.child.lock().unwrap() = Some(child);
+                    let pid = child.id();
+                    if kiosk {
+                        println!("LAUNCHER_SPAWNED pid={pid} index=0 program={}", entry.handle.program);
+                    } else {
+                        println!("APP_SPAWNED index={index} program={} pid={pid}", entry.handle.program);
+                    }
+                    *entry.handle.child.lock().unwrap() = Some(child);
                 }
-                Err(error) => {
-                    eprintln!("LAUNCHER_SPAWN_FAILED {error}");
-                    self.schedule_retry();
+                Err(reason) => {
+                    eprintln!(
+                        "APP_SPAWN_FAILED index={index} program={} reason={reason}",
+                        entry.handle.program
+                    );
+                    entry.next_spawn = should_restart(entry.spec.restart, true).then(|| entry.schedule());
                 }
-            }
-        }
-    }
-
-    fn schedule_retry(&mut self) {
-        if self.started.elapsed() >= HEALTHY_RUNTIME {
-            self.failures = 0;
-        }
-        let delay = backoff(self.failures);
-        self.failures += 1;
-        self.next_spawn = Some(Instant::now() + delay);
-        println!("LAUNCHER_RESTART_IN ms={}", delay.as_millis());
-    }
-
-    fn spawn(&self, display: &mut DisplayHandle, state: &mut AlboxState) -> Result<Child, String> {
-        let spec = self.spec.as_ref().expect("managed");
-        let (client_stream, child_stream) =
-            UnixStream::pair().map_err(|e| format!("socketpair: {e}"))?;
-        let child_fd = OwnedFd::from(child_stream);
-        let raw = child_fd.as_raw_fd();
-        let mut command = Command::new(&spec.program);
-        command
-            .args(&spec.args)
-            .envs(&spec.env)
-            .env("XDG_RUNTIME_DIR", &self.runtime)
-            .env("WAYLAND_DISPLAY", SOCKET_NAME)
-            .env("WAYLAND_SOCKET", "3")
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-        unsafe {
-            command.pre_exec(move || {
-                let ok = if raw == 3 {
-                    fcntl(3, F_SETFD, 0) >= 0
-                } else {
-                    dup2(raw, 3) >= 0
-                };
-                if ok {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::last_os_error())
-                }
-            });
-        }
-        let mut child = command.spawn().map_err(|e| format!("{:?}: {e}", spec.program))?;
-        drop(child_fd);
-        match display.insert_client(client_stream, Arc::new(state.client_state())) {
-            Ok(client) => {
-                state.trust_launcher(client.id());
-                Ok(child)
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                Err(format!("insert client: {e}"))
             }
         }
     }
 }
 
-/// Kill and reap the child with a bounded wait.
-pub fn reap(child: &Mutex<Option<Child>>) {
-    let mut guard = child.lock().unwrap();
-    let Some(child) = guard.as_mut() else {
-        return;
-    };
+impl Entry {
+    /// Counts a failure, logs and returns the next spawn time.
+    fn schedule(&mut self) -> Instant {
+        if self.started.elapsed() >= HEALTHY_RUNTIME {
+            self.failures = 0;
+        }
+        let delay = backoff(self.failures);
+        self.failures += 1;
+        if self.handle.index == 0 {
+            println!("LAUNCHER_RESTART_IN ms={} index=0 program={}", delay.as_millis(), self.handle.program);
+        } else {
+            println!(
+                "APP_RESTART_IN index={} program={} ms={}",
+                self.handle.index,
+                self.handle.program,
+                delay.as_millis()
+            );
+        }
+        Instant::now() + delay
+    }
+}
+
+fn describe(status: ExitStatus) -> String {
+    match status.signal() {
+        Some(signal) => format!("signal:{signal}"),
+        None => format!("code:{}", status.code().unwrap_or(-1)),
+    }
+}
+
+/// Starts one app. The kiosk entry gets a socketpair as fd 3 (`WAYLAND_SOCKET`) and its
+/// client is trusted; helpers connect over the public socket and are never trusted.
+fn spawn(
+    entry: &Entry,
+    runtime: &Path,
+    kiosk: bool,
+    display: &mut DisplayHandle,
+    state: &mut AlboxState,
+) -> Result<Child, String> {
+    let spec = &entry.spec;
+    let mut command = Command::new(&spec.program);
+    command
+        .args(&spec.args)
+        .envs(&spec.env)
+        .env("XDG_RUNTIME_DIR", runtime)
+        .env("WAYLAND_DISPLAY", SOCKET_NAME)
+        .env_remove("WAYLAND_SOCKET")
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if !kiosk {
+        return command.spawn().map_err(|e| format!("{:?}: {e}", spec.program));
+    }
+    let (client_stream, child_stream) = UnixStream::pair().map_err(|e| format!("socketpair: {e}"))?;
+    let child_fd = OwnedFd::from(child_stream);
+    let raw = child_fd.as_raw_fd();
+    command.env("WAYLAND_SOCKET", "3");
+    unsafe {
+        command.pre_exec(move || {
+            let ok = if raw == 3 {
+                fcntl(3, F_SETFD, 0) >= 0
+            } else {
+                dup2(raw, 3) >= 0
+            };
+            if ok {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    let mut child = command.spawn().map_err(|e| format!("{:?}: {e}", spec.program))?;
+    drop(child_fd);
+    match display.insert_client(client_stream, Arc::new(state.client_state())) {
+        Ok(client) => {
+            state.trust_launcher(client.id());
+            Ok(child)
+        }
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!("insert client: {e}"))
+        }
+    }
+}
+
+/// Kill and reap every child (shutdown), in config order.
+#[cfg(feature = "host")]
+pub fn reap_all(handles: &[Handle]) {
+    for handle in handles {
+        reap(handle);
+    }
+}
+
+/// Kill and reap the child with a bounded wait; returns its exit status.
+pub fn reap(handle: &Handle) -> Option<ExitStatus> {
+    let mut guard = handle.child.lock().unwrap();
+    let child = guard.as_mut()?;
     let _ = child.kill();
     let deadline = Instant::now() + Duration::from_millis(500);
     let status = loop {
@@ -293,16 +401,28 @@ pub fn reap(child: &Mutex<Option<Child>>) {
             }
         }
     };
+    let result = status.as_ref().ok().copied();
     match status {
-        Ok(status) => println!(
-            "LAUNCHER_REAPED signal={} code={}",
+        Ok(status) if handle.index == 0 => println!(
+            "LAUNCHER_REAPED signal={} code={} index=0 program={}",
             status.signal().unwrap_or(0),
-            status.code().unwrap_or(-1)
+            status.code().unwrap_or(-1),
+            handle.program
         ),
-        Err(error) => println!("LAUNCHER_REAP_FAILED {error}"),
+        Ok(status) => println!(
+            "APP_REAPED index={} program={} status={}",
+            handle.index,
+            handle.program,
+            describe(status)
+        ),
+        Err(error) => println!(
+            "APP_REAP_FAILED index={} program={} reason={error}",
+            handle.index, handle.program
+        ),
     }
     *guard = None;
     let _ = std::io::stdout().flush();
+    result
 }
 
 #[cfg(test)]
@@ -311,38 +431,52 @@ mod tests {
 
     const GOOD: &str = r#"
 [[apps]]
-role = "launcher"
 command = "/usr/bin/albox-launcher"
 args = ["--kiosk"]
 restart = "always"
 [apps.env]
 ALBOX_DATA_ROOT = "/data"
+
+[[apps]]
+command = "/usr/bin/helper"
+restart = "on-failure"
+
+[[apps]]
+command = "/usr/bin/once"
+restart = "never"
 "#;
 
     #[test]
-    fn parses_launcher() {
-        let spec = parse(GOOD).unwrap().unwrap();
-        assert_eq!(spec.program, OsString::from("/usr/bin/albox-launcher"));
-        assert_eq!(spec.args, vec![OsString::from("--kiosk")]);
-        assert_eq!(spec.env["ALBOX_DATA_ROOT"], "/data");
+    fn parses_ordered_apps() {
+        let apps = parse(GOOD).unwrap();
+        assert_eq!(apps.len(), 3);
+        assert_eq!(apps[0].program, OsString::from("/usr/bin/albox-launcher"));
+        assert_eq!(apps[0].args, vec![OsString::from("--kiosk")]);
+        assert_eq!(apps[0].env["ALBOX_DATA_ROOT"], "/data");
+        let policies: Vec<_> = apps.iter().map(|a| a.restart).collect();
+        assert_eq!(
+            policies,
+            [RestartPolicy::Always, RestartPolicy::OnFailure, RestartPolicy::Never]
+        );
     }
 
     #[test]
     fn defaults_and_empty() {
-        assert_eq!(parse("").unwrap(), None);
-        let spec = parse("[[apps]]\nrole=\"launcher\"\ncommand=\"/bin/x\"").unwrap().unwrap();
-        assert!(spec.args.is_empty() && spec.env.is_empty());
+        assert!(parse("").unwrap().is_empty());
+        let apps = parse("[[apps]]\ncommand=\"/bin/x\"").unwrap();
+        assert!(apps[0].args.is_empty() && apps[0].env.is_empty());
+        assert_eq!(apps[0].restart, RestartPolicy::Always);
     }
 
     #[test]
     fn rejects_invalid() {
         for bad in [
-            "[[apps]]\nrole=\"launcher\"\ncommand=\"relative\"",
-            "[[apps]]\nrole=\"shell\"\ncommand=\"/bin/x\"",
-            "[[apps]]\nrole=\"launcher\"\ncommand=\"/bin/x\"\nrestart=\"never\"",
-            "[[apps]]\nrole=\"launcher\"\ncommand=\"/bin/x\"\nbogus=1",
-            "[[apps]]\nrole=\"launcher\"\ncommand=\"/a\"\n[[apps]]\nrole=\"launcher\"\ncommand=\"/b\"",
-            "[[apps]]\nrole=\"launcher\"\ncommand=\"/a\"\n[apps.env]\n\"A=B\"=\"x\"",
+            "[[apps]]\ncommand=\"relative\"",
+            "[[apps]]\nrole=\"launcher\"\ncommand=\"/bin/x\"",
+            "[[apps]]\ncommand=\"/bin/x\"\nrestart=\"sometimes\"",
+            "[[apps]]\ncommand=\"/bin/x\"\nbogus=1",
+            "[[apps]]\ncommand=\"/a\"\n[[apps]]\ncommand=\"rel\"",
+            "[[apps]]\ncommand=\"/a\"\n[apps.env]\n\"A=B\"=\"x\"",
             "not toml [",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
@@ -350,15 +484,25 @@ ALBOX_DATA_ROOT = "/data"
     }
 
     #[test]
-    fn env_override_wins_and_keeps_config_env() {
+    fn env_override_changes_only_entry_zero() {
         let file = parse(GOOD).unwrap();
-        let spec = resolve(file.clone(), Some(("ALBOX_LAUNCHER", "/o".into())), Some("a  b".into())).unwrap();
-        assert_eq!(spec.program, OsString::from("/o"));
-        assert_eq!(spec.args, vec![OsString::from("a"), OsString::from("b")]);
-        assert_eq!(spec.env["ALBOX_DATA_ROOT"], "/data");
+        let apps = resolve(file.clone(), Some("/o".into()), Some("a  b".into()));
+        assert_eq!(apps[0].program, OsString::from("/o"));
+        assert_eq!(apps[0].args, vec![OsString::from("a"), OsString::from("b")]);
+        assert_eq!(apps[0].env["ALBOX_DATA_ROOT"], "/data");
+        assert_eq!(apps[1..], file[1..]);
         assert_eq!(resolve(file.clone(), None, None), file);
-        assert!(resolve(None, Some(("ALBOX_LAUNCHER", "/o".into())), None).is_some());
-        assert_eq!(resolve(None, None, None), None);
+        assert_eq!(resolve(Vec::new(), Some("/o".into()), None).len(), 1);
+        assert!(resolve(Vec::new(), None, None).is_empty());
+    }
+
+    #[test]
+    fn restart_policy_decisions() {
+        assert!(should_restart(RestartPolicy::Always, false));
+        assert!(should_restart(RestartPolicy::Always, true));
+        assert!(!should_restart(RestartPolicy::Never, true));
+        assert!(should_restart(RestartPolicy::OnFailure, true));
+        assert!(!should_restart(RestartPolicy::OnFailure, false));
     }
 
     #[test]
@@ -367,6 +511,7 @@ ALBOX_DATA_ROOT = "/data"
         assert_eq!(ms, [250, 500, 1000, 2000, 4000, 5000, 5000, 5000]);
     }
 
+    #[cfg(feature = "host")]
     #[test]
     fn trust_flag_never_applies_to_managed_launcher() {
         assert!(trust_first_client(true, false, false));

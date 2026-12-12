@@ -105,12 +105,23 @@ for case in missing invalid; do
   reap "$compositor_pid"; compositor_pid=""
 done
 
-# Managed launcher named by the config only.
+# Managed apps named by the config only: entry 0 is the kiosk, entry 1 a long-running
+# helper, entry 2 a helper that cannot spawn and must never be retried.
+helper="$runtime/helper.sh"
+printf '#!/bin/sh\nexec sleep 600\n' >"$helper"
+chmod 700 "$helper"
 cat >"$runtime/compositor.toml" <<EOF
 [[apps]]
-role = "launcher"
 command = "$launcher_bin"
 restart = "always"
+
+[[apps]]
+command = "$helper"
+restart = "always"
+
+[[apps]]
+command = "$runtime/missing-helper"
+restart = "never"
 EOF
 start_compositor "$runtime" "$runtime/compositor.toml" "$compositor_log"
 
@@ -217,5 +228,17 @@ for log in "$compositor_log"; do
     }
   done
 done
+
+# Helper isolation: the long-running helper kept its pid through the kiosk kill and
+# respawn, the unspawnable one failed exactly once, and neither was ever restarted.
+helper_pid=$(sed -n 's/.*APP_SPAWNED index=1 .* pid=\([0-9][0-9]*\).*/\1/p' "$compositor_log")
+case "$helper_pid" in ''|*[!0-9]*) echo "helper pid not unique/missing" >&2; cat "$compositor_log" >&2; exit 1 ;; esac
+kill -0 "$helper_pid" 2>/dev/null || { echo "helper died with the kiosk" >&2; exit 1; }
+[ "$(grep -c 'APP_SPAWN_FAILED index=2 ' "$compositor_log")" -eq 1 ] || {
+  echo "failing never helper not logged exactly once" >&2; cat "$compositor_log" >&2; exit 1
+}
+if grep -q 'APP_RESTART_IN index=[12] ' "$compositor_log"; then
+  echo "helper restarted unexpectedly" >&2; cat "$compositor_log" >&2; exit 1
+fi
 
 echo KIOSK_FOCUS_OK

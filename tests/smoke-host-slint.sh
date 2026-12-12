@@ -98,10 +98,16 @@ exec "$launcher"
 EOF
 chmod 700 "$wrapper"
 
+helper="$runtime/helper.sh"
+printf '#!/bin/sh\nexec sleep 600\n' >"$helper"
+chmod 700 "$helper"
 cat >"$runtime/compositor.toml" <<EOF
 [[apps]]
-role = "launcher"
 command = "$wrapper"
+restart = "always"
+
+[[apps]]
+command = "$helper"
 restart = "always"
 EOF
 unset ALBOX_LAUNCHER ALBOX_KIOSK_LAUNCHER ALBOX_BOARD_CLIENT ALBOX_TRUST_FIRST_CLIENT ALBOX_LAUNCHER_ARGS
@@ -181,6 +187,11 @@ wait "$child_pid" 2>/dev/null || true
 child_pid=""
 grep -q 'LAUNCHER_REAPED' "$compositor_log" || {
   echo "no bounded child reaping proof" >&2
+  cat "$compositor_log" >&2; exit 1
+}
+
+grep -q 'APP_REAPED index=1 ' "$compositor_log" || {
+  echo "helper was not reaped on shutdown" >&2
   cat "$compositor_log" >&2; exit 1
 }
 

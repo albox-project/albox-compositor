@@ -2,7 +2,6 @@ use std::env;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
-use std::process::Child;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -84,8 +83,8 @@ pub fn run() {
         runtime.path(),
     );
     supervisor.tick(&mut display.handle(), &mut state);
-    let launcher = supervisor.child.clone();
-    start_shutdown_watchdog(launcher.clone());
+    let handles = supervisor.handles();
+    start_shutdown_watchdog(handles.clone());
     unsafe {
         signal(SIGTERM, on_sigterm);
     }
@@ -223,13 +222,13 @@ pub fn run() {
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    launcher::reap(&launcher);
+    launcher::reap_all(&handles);
 }
 
-fn start_shutdown_watchdog(launcher: Arc<Mutex<Option<Child>>>) {
+fn start_shutdown_watchdog(handles: Vec<launcher::Handle>) {
     std::thread::spawn(move || loop {
         if TERMINATE.load(Ordering::SeqCst) {
-            launcher::reap(&launcher);
+            launcher::reap_all(&handles);
             let _ = std::io::stdout().flush();
             unsafe {
                 _exit(0);

@@ -192,22 +192,45 @@ has been done for this commit: board proof is unverified.
 
 ## App-start config
 
-The compositor starts and trusts the kiosk launcher named by `/etc/albox/compositor.toml`
-(override the path with `ALBOX_COMPOSITOR_CONFIG`):
+The compositor starts every program named by `/etc/albox/compositor.toml` (override the path
+with `ALBOX_COMPOSITOR_CONFIG`). There is no role: zero or more `[[apps]]` entries, each just a
+program to start, once the output and Wayland socket are ready, in file order:
 
 ```toml
 [[apps]]
-role = "launcher"            # only "launcher"; zero or one [[apps]] entry
 command = "/usr/bin/albox-launcher"   # absolute path, no shell
 args = []
-restart = "always"           # the only policy: respawn after 250ms..5s backoff (reset after 30s healthy)
+restart = "always"           # always (default) | on-failure | never
 [apps.env]
 ALBOX_DATA_ROOT = "/path"
+
+[[apps]]
+command = "/usr/bin/some-helper"
+restart = "never"
 ```
 
-The child gets a fresh socketpair on fd 3; `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY` and
-`WAYLAND_SOCKET` are forced last. It is spawned after the output and Wayland socket are ready.
-A missing file logs `CONFIG_MISSING path=...`, an invalid one `CONFIG_INVALID path=... reason=...`;
-in both cases no app is started and the compositor stays up. `ALBOX_LAUNCHER`/`ALBOX_KIOSK_LAUNCHER`
-(host) and `ALBOX_BOARD_CLIENT` (DRM) override the program. Public-socket clients are never trusted;
-`ALBOX_TRUST_FIRST_CLIENT` is a host test shortcut that is ignored when a launcher is managed.
+**Kiosk app = the first entry.** Only entry 0 gets a fresh socketpair on fd 3
+(`WAYLAND_SOCKET=3`) and is trusted: it gets the full-output toplevel and the IR/keyboard
+focus. Later entries are helpers: they connect over the public socket (`WAYLAND_SOCKET` is
+removed from their environment), are never trusted, and once the kiosk app is trusted their
+toplevels are not shown and get no kiosk keys. Public-socket clients are never trusted;
+`ALBOX_TRUST_FIRST_CLIENT` is a host test shortcut that is ignored when any app is configured.
+Window stacking among several apps is out of scope (later apps-stack row).
+
+**Restart.** `always` respawns after a 250ms..5s backoff (reset after 30s healthy), including
+after spawn failures; `on-failure` respawns after a spawn failure, a non-zero/signal exit or
+(entry 0) a kiosk disconnect, not after a clean exit; `never` starts once and never retries.
+With `never`/`on-failure` on entry 0 the kiosk can stay blank until an external restart.
+
+**Isolation.** Each entry is supervised independently; a spawn failure or crash affects only
+that entry and is logged per app (`APP_SPAWNED`/`APP_EXITED`/`APP_SPAWN_FAILED`/`APP_RESTART_IN`/
+`APP_REAPED index=N program=...`; entry 0 keeps the `LAUNCHER_*` markers with `index=0`).
+Losing kiosk trust never kills or reschedules helpers. A missing file logs
+`CONFIG_MISSING path=...`, an invalid one `CONFIG_INVALID path=... reason=...` (unknown fields
+such as `role` are invalid); in both cases no app is started and the compositor stays up.
+
+**Overrides.** `ALBOX_LAUNCHER`/`ALBOX_KIOSK_LAUNCHER` (host) and `ALBOX_BOARD_CLIENT` (DRM)
+replace only entry 0's program (args from `ALBOX_LAUNCHER_ARGS`), creating entry 0 when the file
+has none; entry 0's env/restart and entries 1.. still start. To isolate a board smoke from
+helpers set `ALBOX_COMPOSITOR_CONFIG` to an empty file. Child cleanup on the DRM path is left
+to the service manager (systemd `KillMode=control-group`).
