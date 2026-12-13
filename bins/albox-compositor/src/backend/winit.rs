@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::shell_element::{ErrorLayer, ShellElement};
 use crate::control::Control;
 use crate::launcher::{self, Config, Supervisor, SOCKET_NAME, TERMINATE};
 use albox_compositor_core::{dispatch_evdev_key, AlboxState, ClientState, RuntimeDir, SharedState};
@@ -87,6 +88,7 @@ pub fn run(config: Config) {
     supervisor.tick(&mut display.handle(), &mut state);
 
     let mut clients = Vec::new();
+    let mut error_layer = ErrorLayer::default();
     let mut render_pending = true;
     let mut last_frame = Instant::now() - Duration::from_secs(1);
     loop {
@@ -186,7 +188,14 @@ pub fn run(config: Config) {
         if !headless && (render_pending || idle) {
             let size = backend.window_size();
             let damage = Rectangle::from_size(size);
-            if render_and_submit(&mut backend, &surfaces, size, damage) {
+            if render_and_submit(
+                &mut backend,
+                &surfaces,
+                &state,
+                &mut error_layer,
+                size,
+                damage,
+            ) {
                 last_frame = now;
                 render_pending = false;
                 if let Some(pixel) = eligible_launcher_pixel(&state, &surfaces) {
@@ -231,6 +240,8 @@ pub fn run(config: Config) {
 fn render_and_submit(
     backend: &mut winit::WinitGraphicsBackend<GlesRenderer>,
     surfaces: &[WlSurface],
+    state: &AlboxState,
+    error_layer: &mut ErrorLayer,
     size: Size<i32, Physical>,
     damage: Rectangle<i32, Physical>,
 ) -> bool {
@@ -239,19 +250,22 @@ fn render_and_submit(
             return false;
         };
         use smithay::backend::renderer::{Color32F, Frame, Renderer};
-        let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = surfaces
-            .iter()
-            .flat_map(|surface| {
-                render_elements_from_surface_tree(
-                    renderer,
-                    surface,
-                    (0, 0),
-                    1.0,
-                    1.0,
-                    Kind::Unspecified,
-                )
-            })
-            .collect();
+        let elements: Vec<ShellElement> =
+            match error_layer.elements(renderer, state, (size.w, size.h)) {
+                Some(error) => error,
+                None => surfaces
+                    .iter()
+                    .flat_map(|surface| {
+                        render_elements_from_surface_tree::<
+                            _,
+                            WaylandSurfaceRenderElement<GlesRenderer>,
+                        >(
+                            renderer, surface, (0, 0), 1.0, 1.0, Kind::Unspecified
+                        )
+                    })
+                    .map(ShellElement::from)
+                    .collect(),
+            };
         let Ok(mut frame) = renderer.render(
             &mut framebuffer,
             size,

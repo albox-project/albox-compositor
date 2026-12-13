@@ -224,6 +224,7 @@ struct Harness {
     state: AlboxState,
     client_states: Vec<Arc<ServerClientState>>,
     trust_pending: bool,
+    label_pending: Option<String>,
 }
 
 impl Harness {
@@ -242,11 +243,17 @@ impl Harness {
             state,
             client_states: Vec::new(),
             trust_pending: false,
+            label_pending: None,
         }
     }
 
     fn trust_next(&mut self, trusted: bool) {
         self.trust_pending = trusted;
+    }
+
+    /// Label the next accepted client, as the control socket does for minted apps.
+    fn label_next(&mut self, label: &str) {
+        self.label_pending = Some(label.to_owned());
     }
 
     fn pump(&mut self, ticks: usize) {
@@ -264,6 +271,9 @@ impl Harness {
                 if self.trust_pending {
                     self.state.trust_launcher(client.id());
                     self.trust_pending = false;
+                }
+                if let Some(label) = self.label_pending.take() {
+                    self.state.label_client(client.id(), label);
                 }
                 self.client_states.push(cs);
             }
@@ -772,4 +782,44 @@ fn trusted_launcher_is_configured_fullscreen_at_output_size() {
         matches!(fake_top, Some((0, 0, false)) | None),
         "untrusted toplevel sized: {fake_top:?}"
     );
+}
+
+#[test]
+fn kiosk_layers_labelled_apps_above_launcher_and_error_hides_all() {
+    let mut harness = Harness::new("albox-host-layers-test");
+
+    harness.trust_next(true);
+    let mut launcher = SurfaceClient::connect(&mut harness);
+    launcher.init_surfaces(&mut harness, "launcher");
+    harness.label_next("app-1");
+    let mut app = SurfaceClient::connect(&mut harness);
+    app.init_surfaces(&mut harness, "app");
+    let mut stray = SurfaceClient::connect(&mut harness);
+    stray.init_surfaces(&mut harness, "unlabelled");
+    for _ in 0..20 {
+        launcher.dispatch(&mut harness);
+        app.dispatch(&mut harness);
+        stray.dispatch(&mut harness);
+    }
+    assert_eq!(harness.state.mapped.len(), 3, "all three surfaces mapped");
+
+    let shown = harness.state.mapped_surfaces();
+    assert_eq!(shown.len(), 2, "unlabelled toplevel is not drawn");
+    assert!(
+        !harness.state.shell.is_launcher_surface(&shown[0]),
+        "labelled app is topmost"
+    );
+    assert!(
+        harness.state.shell.is_launcher_surface(&shown[1]),
+        "launcher is the bottom layer"
+    );
+
+    harness.state.show_error("boom");
+    assert!(
+        harness.state.mapped_surfaces().is_empty(),
+        "error screen hides every client surface"
+    );
+    harness.state.clear_error();
+    assert_eq!(harness.state.mapped_surfaces().len(), 2);
+    println!("KIOSK_APP_LAYERING PASS");
 }

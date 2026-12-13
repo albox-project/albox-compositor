@@ -22,6 +22,8 @@ use smithay::reexports::drm::control::{Device as DrmControlDevice, ModeTypeFlags
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::utils::DeviceFd;
 
+use super::shell_element::{ErrorLayer, ShellElement};
+
 type Alloc = GbmAllocator<DrmDeviceFd>;
 type Exporter = GbmFramebufferExporter<DrmDeviceFd>;
 type Output = DrmOutput<Alloc, Exporter, u64, DrmDeviceFd>;
@@ -52,6 +54,7 @@ pub struct DrmBoard {
     pending_flip: Option<u64>,
     pending_kind: Option<&'static str>,
     size: (u32, u32),
+    error_layer: ErrorLayer,
 }
 
 impl DrmBoard {
@@ -275,10 +278,7 @@ impl DrmBoard {
             scanout_codes,
             render_formats,
         );
-        let elements = DrmOutputRenderElements::<
-            GlesRenderer,
-            WaylandSurfaceRenderElement<GlesRenderer>,
-        >::new();
+        let elements = DrmOutputRenderElements::<GlesRenderer, ShellElement>::new();
         let drm_output = manager
             .initialize_output(
                 crtc,
@@ -326,6 +326,7 @@ impl DrmBoard {
             pending_flip: None,
             pending_kind: None,
             size,
+            error_layer: ErrorLayer::default(),
         };
         board.log_state();
         Ok((board, notifier))
@@ -375,24 +376,30 @@ impl DrmBoard {
 
     pub fn render_and_queue(&mut self, state: &mut AlboxState) -> Result<bool, String> {
         let surfaces = state.mapped_surfaces();
-        let mut elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = Vec::new();
+        let size = (self.size.0 as i32, self.size.1 as i32);
+        let error = self.error_layer.elements(&mut self.renderer, state, size);
+        let error_shown = error.is_some();
+        let mut elements: Vec<ShellElement> = error.unwrap_or_default();
         for surface in &surfaces {
-            let rendered = render_elements_from_surface_tree(
-                &mut self.renderer,
-                surface,
-                (0, 0),
-                1.0,
-                1.0,
-                Kind::Unspecified,
-            );
+            let rendered =
+                render_elements_from_surface_tree::<_, WaylandSurfaceRenderElement<GlesRenderer>>(
+                    &mut self.renderer,
+                    surface,
+                    (0, 0),
+                    1.0,
+                    1.0,
+                    Kind::Unspecified,
+                );
             println!(
                 "BOARD_DRM_RENDER_ELEMENTS surface={:?} elements={}",
                 surface,
                 rendered.len()
             );
-            elements.extend(rendered);
+            elements.extend(rendered.into_iter().map(ShellElement::from));
         }
-        let kind = if elements.is_empty() {
+        let kind = if error_shown {
+            "ERROR_SCREEN"
+        } else if elements.is_empty() {
             "CLEAR_ONLY"
         } else {
             "CLIENT_CONTENT"

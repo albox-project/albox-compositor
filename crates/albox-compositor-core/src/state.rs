@@ -5,7 +5,7 @@ use smithay::input::SeatState;
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{DisplayHandle, ListeningSocket};
+use smithay::reexports::wayland_server::{DisplayHandle, ListeningSocket, Resource};
 use smithay::utils::{IsAlive, Logical, Serial, Size, Transform, SERIAL_COUNTER};
 use smithay::wayland::compositor::CompositorState;
 use smithay::wayland::output::OutputManagerState;
@@ -133,6 +133,8 @@ pub struct AlboxState {
     pub launcher_focus_serial: Option<Serial>,
     pub disconnects: Arc<std::sync::Mutex<Vec<ClientId>>>,
     pub kiosk_mode: bool,
+    /// Escaped reason of the compositor-owned error screen, when shown.
+    error: Option<String>,
     client_labels: std::collections::HashMap<ClientId, String>,
     #[cfg(feature = "drm")]
     pub dmabuf_state: Option<smithay::wayland::dmabuf::DmabufState>,
@@ -193,6 +195,7 @@ impl AlboxState {
             launcher_focus_serial: None,
             disconnects: Arc::new(std::sync::Mutex::new(Vec::new())),
             kiosk_mode: false,
+            error: None,
             client_labels: std::collections::HashMap::new(),
             #[cfg(feature = "drm")]
             dmabuf_state: None,
@@ -401,16 +404,54 @@ impl AlboxState {
             .unwrap_or(false)
     }
 
-    pub fn mapped_surfaces(&self) -> Vec<WlSurface> {
-        if self.kiosk_mode {
-            self.shell
-                .launcher_surfaces()
-                .into_iter()
-                .filter(|surface| self.mapped.contains(surface))
-                .collect()
-        } else {
-            self.mapped.clone()
+    /// Show the full-screen error screen (no client needed). The reason is
+    /// escaped and capped; keyboard focus is dropped while it is up.
+    pub fn show_error(&mut self, reason: &str) {
+        self.error = Some(crate::error_screen::escape_reason(reason));
+        self.clear_keyboard_focus();
+        self.shared.record("error_shown");
+    }
+
+    pub fn clear_error(&mut self) {
+        if self.error.take().is_some() {
+            self.shared.record("error_cleared");
+            self.sync_launcher_focus();
         }
+    }
+
+    pub fn error_text(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Surfaces to draw, topmost first. The error screen hides everything. In
+    /// kiosk mode the launcher is the bottom layer and windows of labelled app
+    /// clients sit above it; without labels (PoC) only the launcher shows.
+    pub fn mapped_surfaces(&self) -> Vec<WlSurface> {
+        if self.error.is_some() {
+            return Vec::new();
+        }
+        if !self.kiosk_mode {
+            return self.mapped.clone();
+        }
+        let launcher = self
+            .shell
+            .launcher_surfaces()
+            .into_iter()
+            .filter(|surface| self.mapped.contains(surface));
+        let apps = self
+            .xdg_shell_state
+            .toplevel_surfaces()
+            .iter()
+            .map(|toplevel| toplevel.wl_surface().clone())
+            .filter(|surface| {
+                self.mapped.contains(surface)
+                    && !self.shell.is_launcher_surface(surface)
+                    && surface
+                        .client()
+                        .is_some_and(|client| self.client_labels.contains_key(&client.id()))
+            })
+            .collect::<Vec<_>>();
+        apps.into_iter().chain(launcher).collect()
     }
 
     pub fn tick(&mut self) -> usize {

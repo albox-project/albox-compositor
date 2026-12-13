@@ -200,6 +200,22 @@ impl Control {
                     Ok(())
                 }
             },
+            "show_error" => match msg.payload.get("reason").and_then(Value::as_str) {
+                Some(reason) => {
+                    state.show_error(reason);
+                    session.conn.reply(msg.id, &msg.op, json!({}), None)
+                }
+                None => session.conn.reply_error(
+                    msg.id,
+                    &msg.op,
+                    "bad_request",
+                    "reason must be a string",
+                ),
+            },
+            "clear_error" => {
+                state.clear_error();
+                session.conn.reply(msg.id, &msg.op, json!({}), None)
+            }
             _ => session
                 .conn
                 .reply_error(msg.id, &msg.op, "unknown_op", "unknown op"),
@@ -462,5 +478,102 @@ mod tests {
         assert!(again && app, "launcher accepted after reconnect");
         assert!(closed(old), "old minted client connection is closed");
         println!("CONTROL_DISCONNECT_RESETS PASS");
+    }
+
+    #[test]
+    fn error_screen_no_client() {
+        let mut rig = rig(my_uid());
+        let reason = format!("<b>x</b>\x1b[31m\n{}", "é".repeat(300));
+        let (bad, ok) = rig.run(move |path| {
+            let mut c = connect(&path);
+            epoch_of(&mut c);
+            let bad = c.request("show_error", json!({ "reason": 7 })).unwrap();
+            let ok = c
+                .request("show_error", json!({ "reason": reason }))
+                .unwrap();
+            (
+                bad.message.payload["code"].as_str().map(str::to_owned),
+                ok.message.payload,
+            )
+        });
+        assert_eq!(bad.as_deref(), Some("bad_request"));
+        assert_eq!(ok, json!({}));
+        // No Wayland client exists at all: the compositor owns the screen.
+        assert!(rig.state.mapped_surfaces().is_empty());
+        let text = rig.state.error_text().expect("error shown").to_owned();
+        assert!(
+            text.starts_with("<b>x</b>\\x1b[31m\\x0a\\xc3\\xa9"),
+            "{text}"
+        );
+        assert!(text.len() <= albox_compositor_core::error_screen::MAX_REASON_BYTES);
+        assert!(text.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+        let px = albox_compositor_core::error_screen::render_argb(&text, 320, 240);
+        assert!(
+            px.chunks_exact(4).any(|p| p[..3] == [0xff; 3]),
+            "text drawn"
+        );
+
+        rig.run(|path| {
+            let mut c = connect(&path);
+            epoch_of(&mut c);
+            c.request("clear_error", json!({})).unwrap();
+        });
+        assert!(rig.state.error_text().is_none());
+        println!("ERROR_SCREEN_NO_CLIENT PASS");
+    }
+
+    #[test]
+    fn launcher_label_focus() {
+        let mut rig = rig(my_uid());
+        let (minted_tx, minted_rx) = mpsc::channel::<&'static str>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let path = rig.path.clone();
+        let handle = thread::spawn(move || {
+            let mut c = connect(&path);
+            epoch_of(&mut c);
+            let _app = mint(&mut c, "app-1", "app").unwrap();
+            minted_tx.send("app").unwrap();
+            release_rx.recv().unwrap();
+            let _launcher = mint(&mut c, "launcher", "launcher").unwrap();
+            minted_tx.send("launcher").unwrap();
+            release_rx.recv().unwrap();
+            let _app2 = mint(&mut c, "app-2", "app").unwrap();
+            minted_tx.send("app2").unwrap();
+            release_rx.recv().unwrap();
+        });
+        let wait_for = |rig: &mut Rig, want: &str| {
+            let got = loop {
+                rig.pump();
+                if let Ok(got) = minted_rx.try_recv() {
+                    break got;
+                }
+                thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(got, want);
+            for _ in 0..5 {
+                rig.pump();
+            }
+        };
+        wait_for(&mut rig, "app");
+        assert!(!rig.state.is_kiosk(), "an app client never takes the kiosk");
+        assert!(rig.state.shell.trusted_identity().is_none());
+        release_tx.send(()).unwrap();
+        wait_for(&mut rig, "launcher");
+        assert!(rig.state.is_kiosk(), "launcher-kind client is the kiosk");
+        let launcher = rig
+            .state
+            .shell
+            .trusted_identity()
+            .expect("launcher trusted");
+        release_tx.send(()).unwrap();
+        wait_for(&mut rig, "app2");
+        assert_eq!(
+            rig.state.shell.trusted_identity(),
+            Some(launcher),
+            "a later app does not replace the launcher"
+        );
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+        println!("LAUNCHER_LABEL_FOCUS PASS");
     }
 }

@@ -1,3 +1,4 @@
+pub mod error_screen;
 pub mod input;
 pub mod protocols;
 pub mod shell;
