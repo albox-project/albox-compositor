@@ -1,9 +1,13 @@
+// Wired into the backends by the managed-mode backend row; tested standalone.
+#[allow(dead_code)]
+mod control;
 #[cfg(any(feature = "host", feature = "drm"))]
 mod backend;
 #[cfg(any(feature = "host", feature = "drm"))]
 mod launcher;
 
 /// Exit status for a missing or invalid app-start config.
+#[cfg(any(feature = "host", feature = "drm"))]
 const EXIT_CONFIG: i32 = 3;
 
 fn version_line() -> String {

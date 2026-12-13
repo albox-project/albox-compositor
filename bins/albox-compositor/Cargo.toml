@@ -29,3 +29,9 @@ calloop.workspace = true
 smithay.workspace = true
 serde.workspace = true
 toml.workspace = true
+albox-ipc.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

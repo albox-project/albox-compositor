@@ -92,6 +92,12 @@ pub struct SharedState {
     pub events: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
+impl Default for SharedState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SharedState {
     pub fn new() -> Self {
         Self {
@@ -127,6 +133,7 @@ pub struct AlboxState {
     pub launcher_focus_serial: Option<Serial>,
     pub disconnects: Arc<std::sync::Mutex<Vec<ClientId>>>,
     pub kiosk_mode: bool,
+    client_labels: std::collections::HashMap<ClientId, String>,
     #[cfg(feature = "drm")]
     pub dmabuf_state: Option<smithay::wayland::dmabuf::DmabufState>,
     #[cfg(feature = "drm")]
@@ -186,6 +193,7 @@ impl AlboxState {
             launcher_focus_serial: None,
             disconnects: Arc::new(std::sync::Mutex::new(Vec::new())),
             kiosk_mode: false,
+            client_labels: std::collections::HashMap::new(),
             #[cfg(feature = "drm")]
             dmabuf_state: None,
             #[cfg(feature = "drm")]
@@ -240,9 +248,19 @@ impl AlboxState {
         }
     }
 
+    /// Record the label of a client minted over the control socket.
+    pub fn label_client(&mut self, id: ClientId, label: String) {
+        self.client_labels.insert(id, label);
+    }
+
+    pub fn client_label(&self, id: &ClientId) -> Option<&str> {
+        self.client_labels.get(id).map(String::as_str)
+    }
+
     pub fn drain_disconnects(&mut self) {
         let ids = std::mem::take(&mut *self.disconnects.lock().unwrap());
         for id in ids {
+            self.client_labels.remove(&id);
             if self
                 .shell
                 .trusted_identity()
@@ -333,7 +351,7 @@ impl AlboxState {
             return;
         }
         let toplevels = self.xdg_shell_state.toplevel_surfaces();
-        if let Some(toplevel) = self.shell.configured_toplevel(&toplevels) {
+        if let Some(toplevel) = self.shell.configured_toplevel(toplevels) {
             let surface = toplevel.wl_surface().clone();
             let focused = self.seat.keyboard().current_focus();
             if focused.as_ref() == Some(&surface) {
