@@ -15,6 +15,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4.2.2
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
       - name: Install stable Rust with rustfmt and clippy
         run: |
           rustup toolchain install stable --profile minimal -c rustfmt,clippy
