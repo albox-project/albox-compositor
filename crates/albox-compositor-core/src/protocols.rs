@@ -173,13 +173,13 @@ pub fn send_frames_surface_tree(surface: &WlSurface, time: u32) -> usize {
         (),
         |_, _, &()| TraversalAction::DoChildren(()),
         |_surface, states, &()| {
-            let callbacks: Vec<_> = states
-                .cached_state
-                .get::<SurfaceAttributes>()
-                .current()
-                .frame_callbacks
-                .drain(..)
-                .collect();
+            let callbacks = std::mem::take(
+                &mut states
+                    .cached_state
+                    .get::<SurfaceAttributes>()
+                    .current()
+                    .frame_callbacks,
+            );
             sent += callbacks.len();
             for callback in callbacks {
                 callback.done(time);
