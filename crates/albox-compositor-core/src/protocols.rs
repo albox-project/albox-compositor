@@ -1,16 +1,17 @@
 use std::sync::{Arc, Mutex};
 
 use smithay::delegate_compositor;
-use smithay::delegate_output;
-use smithay::delegate_seat;
 #[cfg(feature = "drm")]
 use smithay::delegate_dmabuf;
+use smithay::delegate_output;
+use smithay::delegate_seat;
 use smithay::delegate_shm;
 use smithay::delegate_xdg_shell;
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use smithay::reexports::wayland_server::protocol::{wl_seat::WlSeat, wl_surface::WlSurface};
 use smithay::reexports::wayland_server::Client;
+use smithay::utils::Serial;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     with_surface_tree_downward, CompositorClientState, CompositorHandler, CompositorState,
@@ -20,7 +21,6 @@ use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
-use smithay::utils::Serial;
 
 use crate::state::AlboxState;
 
@@ -38,7 +38,10 @@ impl ClientData for ClientState {
 }
 
 impl BufferHandler for AlboxState {
-    fn buffer_destroyed(&mut self, _buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer) {
+    fn buffer_destroyed(
+        &mut self,
+        _buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+    ) {
         self.events.push("buffer_destroyed".into());
     }
 }
@@ -60,7 +63,12 @@ impl CompositorHandler for AlboxState {
                 .current()
                 .buffer
                 .as_ref()
-                .is_some_and(|b| matches!(b, smithay::wayland::compositor::BufferAssignment::NewBuffer(_)))
+                .is_some_and(|b| {
+                    matches!(
+                        b,
+                        smithay::wayland::compositor::BufferAssignment::NewBuffer(_)
+                    )
+                })
         });
         let trusted = self
             .shell
@@ -129,7 +137,13 @@ impl XdgShellHandler for AlboxState {
 
     fn grab(&mut self, _surface: PopupSurface, _seat: WlSeat, _serial: Serial) {}
 
-    fn reposition_request(&mut self, _surface: PopupSurface, _positioner: PositionerState, _token: u32) {}
+    fn reposition_request(
+        &mut self,
+        _surface: PopupSurface,
+        _positioner: PositionerState,
+        _token: u32,
+    ) {
+    }
 }
 
 impl SeatHandler for AlboxState {
@@ -142,7 +156,12 @@ impl SeatHandler for AlboxState {
     }
 
     fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}
-    fn cursor_image(&mut self, _seat: &Seat<Self>, _image: smithay::input::pointer::CursorImageStatus) {}
+    fn cursor_image(
+        &mut self,
+        _seat: &Seat<Self>,
+        _image: smithay::input::pointer::CursorImageStatus,
+    ) {
+    }
 }
 
 impl smithay::wayland::output::OutputHandler for AlboxState {}
@@ -198,8 +217,10 @@ impl smithay::wayland::dmabuf::DmabufHandler for AlboxState {
                 "BOARD_DMABUF_IMPORT_REJECTED code={:?} modifier={:?}",
                 format.code, format.modifier
             );
-            self.shared
-                .record(format!("dmabuf_rejected:{:?}:{:?}", format.code, format.modifier));
+            self.shared.record(format!(
+                "dmabuf_rejected:{:?}:{:?}",
+                format.code, format.modifier
+            ));
             notifier.failed();
             return;
         }

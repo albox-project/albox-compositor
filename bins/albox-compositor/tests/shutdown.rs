@@ -106,7 +106,10 @@ impl Run {
         let (tx, lines) = mpsc::channel();
         let out = child.stdout.take().unwrap();
         let err = child.stderr.take().unwrap();
-        for stream in [Box::new(out) as Box<dyn std::io::Read + Send>, Box::new(err)] {
+        for stream in [
+            Box::new(out) as Box<dyn std::io::Read + Send>,
+            Box::new(err),
+        ] {
             let tx = tx.clone();
             std::thread::spawn(move || {
                 for line in BufReader::new(stream).lines().map_while(Result::ok) {
@@ -114,7 +117,11 @@ impl Run {
                 }
             });
         }
-        Run { child, lines, seen: Vec::new() }
+        Run {
+            child,
+            lines,
+            seen: Vec::new(),
+        }
     }
 
     fn wait_for(&mut self, marker: &str, secs: u64) -> bool {
@@ -156,12 +163,22 @@ impl Run {
 fn pids(log: &[String], marker: &str) -> Vec<i32> {
     log.iter()
         .filter(|l| l.contains(marker))
-        .filter_map(|l| l.split("pid=").nth(1)?.split_whitespace().next()?.parse().ok())
+        .filter_map(|l| {
+            l.split("pid=")
+                .nth(1)?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
         .collect()
 }
 
 fn alive(pid: i32) -> bool {
-    unsafe { kill(pid, 0) == 0 && !fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z")) }
+    unsafe {
+        kill(pid, 0) == 0
+            && !fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z"))
+    }
 }
 
 fn shutdown_case(signal: i32, tag: &str, slot: u32) {
@@ -181,16 +198,32 @@ fn shutdown_case(signal: i32, tag: &str, slot: u32) {
     )
     .unwrap();
     let mut run = Run::start(&scratch.0, &config, &x);
-    assert!(run.wait_for("LAUNCHER_SPAWNED", 20), "no LAUNCHER_SPAWNED:\n{}", run.log());
-    assert!(run.wait_for("APP_SPAWNED", 20), "no APP_SPAWNED:\n{}", run.log());
+    assert!(
+        run.wait_for("LAUNCHER_SPAWNED", 20),
+        "no LAUNCHER_SPAWNED:\n{}",
+        run.log()
+    );
+    assert!(
+        run.wait_for("APP_SPAWNED", 20),
+        "no APP_SPAWNED:\n{}",
+        run.log()
+    );
     let children: Vec<i32> = pids(&run.seen, "SPAWNED");
     assert_eq!(children.len(), 2, "{}", run.log());
     assert!(unsafe { kill(run.child.id() as i32, signal) } == 0);
     let status = run.exit(10);
     let status = status.unwrap_or_else(|| panic!("no exit after signal {signal}:\n{}", run.log()));
     assert_eq!(status.code(), Some(0), "{}", run.log());
-    assert!(run.seen.iter().any(|l| l.contains("LAUNCHER_REAPED")), "{}", run.log());
-    assert!(run.seen.iter().any(|l| l.contains("APP_REAPED")), "{}", run.log());
+    assert!(
+        run.seen.iter().any(|l| l.contains("LAUNCHER_REAPED")),
+        "{}",
+        run.log()
+    );
+    assert!(
+        run.seen.iter().any(|l| l.contains("APP_REAPED")),
+        "{}",
+        run.log()
+    );
     for pid in children {
         assert!(!alive(pid), "child {pid} still alive");
     }
@@ -223,7 +256,10 @@ fn config_fatal(tag: &str, content: Option<&str>, marker: &str) {
     let text = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(3), "{text}");
     assert!(text.contains(marker), "{text}");
-    assert!(!text.contains("BOARD_DRM_FATAL") && !text.contains("panicked"), "{text}");
+    assert!(
+        !text.contains("BOARD_DRM_FATAL") && !text.contains("panicked"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -247,7 +283,10 @@ fn version_prints_without_a_backend() {
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
     let line = String::from_utf8_lossy(&output.stdout);
-    let want = match option_env!("ALBOX_GIT_HASH").map(str::trim).filter(|h| !h.is_empty()) {
+    let want = match option_env!("ALBOX_GIT_HASH")
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
         Some(hash) => format!("albox-compositor {} {hash}\n", env!("CARGO_PKG_VERSION")),
         None => format!("albox-compositor {} unknown\n", env!("CARGO_PKG_VERSION")),
     };

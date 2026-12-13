@@ -6,7 +6,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::launcher::{self, Supervisor, SOCKET_NAME, TERMINATE};
+use crate::control::Control;
+use crate::launcher::{self, Config, Supervisor, SOCKET_NAME, TERMINATE};
 use albox_compositor_core::{dispatch_evdev_key, AlboxState, ClientState, RuntimeDir, SharedState};
 use smithay::backend::input::{InputEvent, KeyState, KeyboardKeyEvent};
 use smithay::backend::renderer::element::surface::{
@@ -28,9 +29,20 @@ const F_GETFL: i32 = 3;
 const F_SETFL: i32 = 4;
 const O_NONBLOCK: i32 = 2048;
 
-pub fn run(specs: Vec<launcher::AppSpec>) {
+pub fn run(config: Config) {
     let runtime = RuntimeDir::prepare().expect("runtime dir");
-    let listener = runtime.socket(SOCKET_NAME).expect("wayland socket");
+    // Managed mode has no public socket: every client is minted over the control socket.
+    let managed = config.control.is_some();
+    let listener = (!managed).then(|| runtime.socket(SOCKET_NAME).expect("wayland socket"));
+    let mut control = config.control.as_ref().map(|control| {
+        Control::bind(control).unwrap_or_else(|error| {
+            eprintln!("CONTROL_BIND_FATAL {error}");
+            std::process::exit(1);
+        })
+    });
+    if let Some(control) = &control {
+        println!("MANAGED_MODE public_socket=off epoch={}", control.epoch());
+    }
 
     let mut display: Display<AlboxState> = Display::new().expect("display");
     let shared = SharedState::new();
@@ -71,14 +83,17 @@ pub fn run(specs: Vec<launcher::AppSpec>) {
     if !headless {
         state.configure_output((output_size.w as u32, output_size.h as u32), 60_000);
     }
-    let mut supervisor = Supervisor::new(specs, runtime.path());
+    let mut supervisor = Supervisor::new(config.apps, runtime.path());
     supervisor.tick(&mut display.handle(), &mut state);
 
     let mut clients = Vec::new();
     let mut render_pending = true;
     let mut last_frame = Instant::now() - Duration::from_secs(1);
     loop {
-        if let Ok(Some(stream)) = listener.accept() {
+        if let Some(control) = control.as_mut() {
+            control.pump(&mut display.handle(), &mut state);
+        }
+        if let Some(Ok(Some(stream))) = listener.as_ref().map(|l| l.accept()) {
             if let Ok(client) = display
                 .handle()
                 .insert_client(stream, Arc::new(state.client_state()))
@@ -150,7 +165,10 @@ pub fn run(specs: Vec<launcher::AppSpec>) {
         state.drain_disconnects();
         supervisor.tick(&mut display.handle(), &mut state);
         if was_trusted && state.shell.trusted_identity().is_none() {
-            println!("LAUNCHER_CLEARED focus={}", state.keyboard_focus_is_launcher());
+            println!(
+                "LAUNCHER_CLEARED focus={}",
+                state.keyboard_focus_is_launcher()
+            );
         }
 
         if !headless {
@@ -234,9 +252,11 @@ fn render_and_submit(
                 )
             })
             .collect();
-        let Ok(mut frame) =
-            renderer.render(&mut framebuffer, size, smithay::utils::Transform::Flipped180)
-        else {
+        let Ok(mut frame) = renderer.render(
+            &mut framebuffer,
+            size,
+            smithay::utils::Transform::Flipped180,
+        ) else {
             return false;
         };
         let _ = frame.clear(Color32F::new(0.06, 0.0, 0.12, 1.0), &[damage]);

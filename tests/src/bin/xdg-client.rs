@@ -30,9 +30,16 @@ impl Dispatch<WlRegistry, ()> for ClientApp {
         _conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wayland_client::protocol::wl_registry::Event::Global { name, interface, version } = event {
+        if let wayland_client::protocol::wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
             match interface.as_str() {
-                "wl_compositor" => state.compositor = Some(registry.bind(name, version.min(6), qh, ())),
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()))
+                }
                 "wl_shm" => state.shm = Some(registry.bind(name, version.min(2), qh, ())),
                 "xdg_wm_base" => state.wm_base = Some(registry.bind(name, version.min(3), qh, ())),
                 _ => {}
@@ -101,7 +108,9 @@ impl Dispatch<XdgSurface, ()> for ClientApp {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let wayland_protocols::xdg::shell::client::xdg_surface::Event::Configure { serial } = event {
+        if let wayland_protocols::xdg::shell::client::xdg_surface::Event::Configure { serial } =
+            event
+        {
             surface.ack_configure(serial);
             state.configured.store(true, Ordering::SeqCst);
         }

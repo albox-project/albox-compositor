@@ -23,6 +23,7 @@ pub const DEFAULT_SOCKET: &str = "/run/albox-compositor/control.sock";
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_LABEL: usize = 64;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlConfig {
     pub socket: PathBuf,
     /// The only uid allowed to connect (checked via SO_PEERCRED).
@@ -81,6 +82,7 @@ impl Control {
         self.epoch
     }
 
+    #[cfg(test)]
     pub fn connected(&self) -> bool {
         self.session.is_some()
     }

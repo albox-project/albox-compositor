@@ -3,7 +3,9 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use albox_compositor_core::{AlboxState, ClientState as ServerClientState, RuntimeDir, SharedState};
+use albox_compositor_core::{
+    AlboxState, ClientState as ServerClientState, RuntimeDir, SharedState,
+};
 use smithay::reexports::wayland_server::{Display, ListeningSocket, Resource};
 use wayland_client::protocol::wl_callback::WlCallback;
 use wayland_client::protocol::wl_compositor::WlCompositor;
@@ -40,11 +42,24 @@ impl Dispatch<WlRegistry, ()> for ClientStateData {
         _conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wayland_client::protocol::wl_registry::Event::Global { name, interface, version } = event {
+        if let wayland_client::protocol::wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
             match interface.as_str() {
-                "wl_compositor" => state.compositor = Some(registry.bind::<WlCompositor, (), Self>(name, version.min(6), qh, ())),
-                "wl_shm" => state.shm = Some(registry.bind::<WlShm, (), Self>(name, version.min(2), qh, ())),
-                "xdg_wm_base" => state.wm_base = Some(registry.bind::<XdgWmBase, (), Self>(name, version.min(3), qh, ())),
+                "wl_compositor" => {
+                    state.compositor =
+                        Some(registry.bind::<WlCompositor, (), Self>(name, version.min(6), qh, ()))
+                }
+                "wl_shm" => {
+                    state.shm = Some(registry.bind::<WlShm, (), Self>(name, version.min(2), qh, ()))
+                }
+                "xdg_wm_base" => {
+                    state.wm_base =
+                        Some(registry.bind::<XdgWmBase, (), Self>(name, version.min(3), qh, ()))
+                }
                 _ => {}
             }
         }
@@ -123,7 +138,10 @@ impl Dispatch<WlCallback, ()> for ClientStateData {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if matches!(event, wayland_client::protocol::wl_callback::Event::Done { .. }) {
+        if matches!(
+            event,
+            wayland_client::protocol::wl_callback::Event::Done { .. }
+        ) {
             state.observed.lock().unwrap().frame_done = true;
         }
     }
@@ -153,7 +171,9 @@ impl Dispatch<XdgSurface, ()> for ClientStateData {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let wayland_protocols::xdg::shell::client::xdg_surface::Event::Configure { serial } = event {
+        if let wayland_protocols::xdg::shell::client::xdg_surface::Event::Configure { serial } =
+            event
+        {
             let mut observed = state.observed.lock().unwrap();
             observed.configured = true;
             observed.ack_serial = Some(serial);
@@ -175,10 +195,17 @@ impl Dispatch<XdgToplevel, ()> for ClientStateData {
 
 struct ShmFile(std::fs::File);
 
-fn pump_server(display: &mut Display<AlboxState>, state: &mut AlboxState, listener: &ListeningSocket, ticks: usize) {
+fn pump_server(
+    display: &mut Display<AlboxState>,
+    state: &mut AlboxState,
+    listener: &ListeningSocket,
+    ticks: usize,
+) {
     for _ in 0..ticks {
         if let Ok(Some(stream)) = listener.accept() {
-            let _ = display.handle().insert_client(stream, Arc::new(ServerClientState::default()));
+            let _ = display
+                .handle()
+                .insert_client(stream, Arc::new(ServerClientState::default()));
         }
         let _ = display.dispatch_clients(state);
         let _ = display.flush_clients();
@@ -201,7 +228,10 @@ fn xdg_configure_ack_commit_render_frame_cleanup() {
     let conn = Connection::from_socket(stream).unwrap();
     let observed = Arc::new(Mutex::new(Observed::default()));
     let mut queue: EventQueue<ClientStateData> = conn.new_event_queue();
-    let mut client = ClientStateData { observed: observed.clone(), ..Default::default() };
+    let mut client = ClientStateData {
+        observed: observed.clone(),
+        ..Default::default()
+    };
 
     let qh = queue.handle();
     let _registry = conn.display().get_registry(&qh, ());
@@ -238,7 +268,11 @@ fn xdg_configure_ack_commit_render_frame_cleanup() {
             break;
         }
     }
-    let serial = observed.lock().unwrap().ack_serial.expect("initial configure serial");
+    let serial = observed
+        .lock()
+        .unwrap()
+        .ack_serial
+        .expect("initial configure serial");
     xdg_surface.ack_configure(serial);
 
     let mut file = ShmFile(tempfile::tempfile().unwrap());
@@ -249,10 +283,16 @@ fn xdg_configure_ack_commit_render_frame_cleanup() {
     }
     std::io::Write::write_all(&mut file.0, &contents).unwrap();
     let qh = queue.handle();
-    let pool = shm
-        .create_pool(file.0.as_fd(), 64 * 64 * 4, &qh, ());
-    let buffer = pool
-        .create_buffer(0, 64, 64, 64 * 4, wayland_client::protocol::wl_shm::Format::Argb8888, &qh, ());
+    let pool = shm.create_pool(file.0.as_fd(), 64 * 64 * 4, &qh, ());
+    let buffer = pool.create_buffer(
+        0,
+        64,
+        64,
+        64 * 4,
+        wayland_client::protocol::wl_shm::Format::Argb8888,
+        &qh,
+        (),
+    );
     surface.attach(Some(&buffer), 0, 0);
     let _callback = surface.frame(&qh, ());
     surface.commit();
@@ -269,11 +309,27 @@ fn xdg_configure_ack_commit_render_frame_cleanup() {
 
     let seen = observed.lock().unwrap();
     let server_events = state.events.clone();
-    assert!(seen.configured, "client received xdg configure before attach");
-    assert!(seen.frame_done, "client received frame callback after render tick");
-    assert!(server_events.iter().any(|event| event == "commit"), "server saw wl_surface.commit");
-    assert!(server_events.iter().any(|event| event == "frame"), "server rendered a frame");
-    assert_eq!(state.sample_pixel, Some([0x00, 0xff, 0x40, 0xff]), "compositor sampled the nonblank shm pixel");
+    assert!(
+        seen.configured,
+        "client received xdg configure before attach"
+    );
+    assert!(
+        seen.frame_done,
+        "client received frame callback after render tick"
+    );
+    assert!(
+        server_events.iter().any(|event| event == "commit"),
+        "server saw wl_surface.commit"
+    );
+    assert!(
+        server_events.iter().any(|event| event == "frame"),
+        "server rendered a frame"
+    );
+    assert_eq!(
+        state.sample_pixel,
+        Some([0x00, 0xff, 0x40, 0xff]),
+        "compositor sampled the nonblank shm pixel"
+    );
     drop(seen);
 
     drop(_callback);
@@ -288,5 +344,8 @@ fn xdg_configure_ack_commit_render_frame_cleanup() {
         let _ = guard.read();
     }
     queue.dispatch_pending(&mut client).unwrap();
-    assert!(state.mapped.iter().all(|surface| !surface.is_alive()), "mapped surfaces cleaned up after client destroy");
+    assert!(
+        state.mapped.iter().all(|surface| !surface.is_alive()),
+        "mapped surfaces cleaned up after client destroy"
+    );
 }

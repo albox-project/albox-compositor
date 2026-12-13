@@ -379,13 +379,14 @@ impl SurfaceClient {
         use std::io::Write;
         let qh = self.queue.handle();
         let mut file = tempfile::tempfile().unwrap();
-        file.write_all(&vec![0x40u8; (width * height * 4) as usize]).unwrap();
-        let pool = self
-            .data
-            .shm
-            .clone()
-            .expect("wl_shm")
-            .create_pool(file.as_fd(), width * height * 4, &qh, ());
+        file.write_all(&vec![0x40u8; (width * height * 4) as usize])
+            .unwrap();
+        let pool = self.data.shm.clone().expect("wl_shm").create_pool(
+            file.as_fd(),
+            width * height * 4,
+            &qh,
+            (),
+        );
         let buffer = pool.create_buffer(
             0,
             width,
@@ -483,7 +484,10 @@ fn host_focus_gate_blocks_ack_and_home_until_focus_returns() {
         launcher.dispatch(&mut harness);
     }
     let observed = launcher.observed.lock().unwrap();
-    assert_eq!(observed.enter, gated_enters, "gated ACK/HOME must not refocus");
+    assert_eq!(
+        observed.enter, gated_enters,
+        "gated ACK/HOME must not refocus"
+    );
     assert!(
         !observed
             .keys
@@ -681,10 +685,16 @@ fn initial_empty_commit_keeps_trust_and_real_unmap_revokes_it() {
     let mut launcher = SurfaceClient::connect(&mut harness);
     launcher.init_surfaces(&mut harness, "winit launcher");
     assert!(
-        launcher.wait_for(&mut harness, |o| o.configured && o.frame_done && o.enter > 0),
+        launcher.wait_for(&mut harness, |o| o.configured
+            && o.frame_done
+            && o.enter > 0),
         "empty initial commit must not unregister the trusted toplevel"
     );
-    assert_eq!(harness.state.mapped_surfaces().len(), 1, "rendered once mapped");
+    assert_eq!(
+        harness.state.mapped_surfaces().len(),
+        1,
+        "rendered once mapped"
+    );
     assert!(harness.state.launcher_sample_pixel.is_some());
 
     launcher.unmap();
@@ -726,7 +736,10 @@ fn trusted_launcher_is_configured_fullscreen_at_output_size() {
     for _ in 0..20 {
         launcher.dispatch(&mut harness);
     }
-    assert_eq!(launcher.observed.lock().unwrap().toplevel_configures, configures);
+    assert_eq!(
+        launcher.observed.lock().unwrap().toplevel_configures,
+        configures
+    );
 
     // Mode change: configure re-sent, and the client's matching buffer is what the server holds.
     harness.state.configure_output((800, 600), 60_000);
@@ -750,7 +763,10 @@ fn trusted_launcher_is_configured_fullscreen_at_output_size() {
     // A non-trusted toplevel gets no kiosk sizing.
     let mut fake = SurfaceClient::connect(&mut harness);
     fake.init_surfaces(&mut harness, "fake");
-    assert!(fake.wait_for(&mut harness, |o| o.configured), "fake configured");
+    assert!(
+        fake.wait_for(&mut harness, |o| o.configured),
+        "fake configured"
+    );
     let fake_top = fake.observed.lock().unwrap().toplevel;
     assert!(
         matches!(fake_top, Some((0, 0, false)) | None),

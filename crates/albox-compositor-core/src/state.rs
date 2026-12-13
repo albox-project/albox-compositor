@@ -215,7 +215,10 @@ impl AlboxState {
     ) -> Result<(), String> {
         use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufState};
         if !device_path.exists() {
-            return Err(format!("dmabuf feedback device missing: {}", device_path.display()));
+            return Err(format!(
+                "dmabuf feedback device missing: {}",
+                device_path.display()
+            ));
         }
         self.supported_dmabuf_formats = formats.clone();
         let feedback = DmabufFeedbackBuilder::new(device_id, formats)
@@ -322,7 +325,11 @@ impl AlboxState {
     /// Output size in logical pixels (mode, transform and scale applied);
     /// never zero.
     pub fn output_logical_size(&self) -> Size<i32, Logical> {
-        let mode = self.output.current_mode().map(|m| m.size).unwrap_or_default();
+        let mode = self
+            .output
+            .current_mode()
+            .map(|m| m.size)
+            .unwrap_or_default();
         let physical = self.output.current_transform().transform_size(mode);
         let scale = self.output.current_scale().fractional_scale();
         let dim = |v: i32| ((v as f64 / scale).round() as i32).max(1);

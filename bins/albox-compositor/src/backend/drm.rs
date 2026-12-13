@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use albox_compositor_core::AlboxState;
-use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::format::get_opaque;
+use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Format, Fourcc};
 use smithay::backend::drm::compositor::FrameFlags;
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
@@ -275,8 +275,10 @@ impl DrmBoard {
             scanout_codes,
             render_formats,
         );
-        let elements =
-            DrmOutputRenderElements::<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>::new();
+        let elements = DrmOutputRenderElements::<
+            GlesRenderer,
+            WaylandSurfaceRenderElement<GlesRenderer>,
+        >::new();
         let drm_output = manager
             .initialize_output(
                 crtc,
@@ -446,9 +448,7 @@ impl DrmBoard {
                 let kind = self.pending_kind.take().unwrap_or("UNKNOWN");
                 let time = self.elapsed_millis();
                 let callbacks = state.present_frame(time);
-                println!(
-                    "BOARD_DRM_FLIP_COMPLETE id={id} kind={kind} callbacks={callbacks}"
-                );
+                println!("BOARD_DRM_FLIP_COMPLETE id={id} kind={kind} callbacks={callbacks}");
                 if kind == "CLIENT_CONTENT" {
                     state.shared.record(format!("client_content_flip:{id}"));
                 }
@@ -525,7 +525,9 @@ fn select_mode(
             .filter(|mode| {
                 mode.size().0 == width
                     && mode.size().1 == height
-                    && hz.map(|hz| mode.vrefresh() == u32::from(hz)).unwrap_or(true)
+                    && hz
+                        .map(|hz| mode.vrefresh() == u32::from(hz))
+                        .unwrap_or(true)
             })
             .collect();
         if matches.len() != 1 {

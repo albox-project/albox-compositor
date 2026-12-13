@@ -17,7 +17,8 @@ use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::Display;
 
 use super::drm::DrmBoard;
-use crate::launcher::{self, Supervisor, SOCKET_NAME, TERMINATE};
+use crate::control::Control;
+use crate::launcher::{Config, Supervisor, SOCKET_NAME, TERMINATE};
 
 pub struct SessionLifetime {
     pub session: LibSeatSession,
@@ -38,8 +39,8 @@ impl SessionLifetime {
     }
 
     pub fn card(&self) -> Result<PathBuf, String> {
-        if let Some(path) =
-            smithay_udev::primary_gpu(&self.seat_name).map_err(|e| format!("udev primary GPU: {e}"))?
+        if let Some(path) = smithay_udev::primary_gpu(&self.seat_name)
+            .map_err(|e| format!("udev primary GPU: {e}"))?
         {
             return Ok(path);
         }
@@ -58,16 +59,29 @@ impl SessionLifetime {
     }
 }
 
-pub fn run(shared: SharedState, specs: Vec<launcher::AppSpec>) -> Result<(), String> {
+pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
     let mut sessions = SessionLifetime::open()?;
     let seat_name = sessions.seat_name.clone();
     let card = sessions.card()?;
     let drm_fd = sessions.open_card(&card)?;
 
     let display: Display<AlboxState> = Display::new().map_err(|e| format!("display: {e}"))?;
-    let listener =
-        smithay::wayland::socket::ListeningSocketSource::with_name(SOCKET_NAME)
-            .map_err(|e| format!("wayland socket: {e}"))?;
+    // Managed mode has no public socket: every client is minted over the control socket.
+    let listener = match config.control {
+        Some(_) => None,
+        None => Some(
+            smithay::wayland::socket::ListeningSocketSource::with_name(SOCKET_NAME)
+                .map_err(|e| format!("wayland socket: {e}"))?,
+        ),
+    };
+    let control = config
+        .control
+        .as_ref()
+        .map(|c| Control::bind(c).map_err(|e| format!("control socket: {e}")))
+        .transpose()?;
+    if let Some(control) = &control {
+        println!("MANAGED_MODE public_socket=off epoch={}", control.epoch());
+    }
 
     let mut event_loop: EventLoop<'static, BoardState> =
         EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
@@ -84,20 +98,25 @@ pub fn run(shared: SharedState, specs: Vec<launcher::AppSpec>) -> Result<(), Str
         handle: handle.clone(),
         drm_generation: 1,
         flip_id: 0,
+        control,
         launcher: Supervisor::new(
-            specs,
+            config.apps,
             std::path::Path::new(&std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default()),
         ),
     };
     let (drm, notifier) =
         DrmBoard::new(&card, drm_fd, &mut state.albox, &state.display.handle(), 0)?;
-    state.albox.configure_output(drm.mode_size(), drm.mode_refresh());
+    state
+        .albox
+        .configure_output(drm.mode_size(), drm.mode_refresh());
     state.flip_id = drm.next_flip_id();
     state.drm = Some(drm);
     register_drm_notifier(&handle, notifier, state.drm_generation)
         .map_err(|e| format!("initial drm notifier: {e}"))?;
 
-    state.launcher.tick(&mut state.display.handle(), &mut state.albox);
+    state
+        .launcher
+        .tick(&mut state.display.handle(), &mut state.albox);
 
     let session = RefCell::new(sessions.session.clone());
     let card_for_resume = card.clone();
@@ -114,9 +133,8 @@ pub fn run(shared: SharedState, specs: Vec<launcher::AppSpec>) -> Result<(), Str
         })
         .map_err(|e| format!("session notifier source: {e}"))?;
 
-    let mut libinput_context = libinput::Libinput::new_with_udev(LibinputSessionInterface::from(
-        sessions.session.clone(),
-    ));
+    let mut libinput_context =
+        libinput::Libinput::new_with_udev(LibinputSessionInterface::from(sessions.session.clone()));
     libinput_context
         .udev_assign_seat(&seat_name)
         .map_err(|_| "libinput udev seat assignment failed".to_string())?;
@@ -200,31 +218,41 @@ pub fn run(shared: SharedState, specs: Vec<launcher::AppSpec>) -> Result<(), Str
                 state.albox.shared.record("drm_removed");
             }
             smithay_udev::UdevEvent::Added { path, .. } => {
-                state.albox.shared.record(format!("drm_added:{}", path.display()));
+                state
+                    .albox
+                    .shared
+                    .record(format!("drm_added:{}", path.display()));
             }
         })
         .map_err(|e| format!("udev source: {e}"))?;
 
-    event_loop
-        .handle()
-        .insert_source(listener, |stream, _, state| {
-            // Public-socket clients are never trusted; only the supervised launcher is.
-            let _ = state
-                .display
-                .handle()
-                .insert_client(stream, Arc::new(state.albox.client_state()));
-        })
-        .map_err(|e| format!("wayland source: {e}"))?;
+    if let Some(listener) = listener {
+        event_loop
+            .handle()
+            .insert_source(listener, |stream, _, state| {
+                // Public-socket clients are never trusted; only the supervised launcher is.
+                let _ = state
+                    .display
+                    .handle()
+                    .insert_client(stream, Arc::new(state.albox.client_state()));
+            })
+            .map_err(|e| format!("wayland source: {e}"))?;
+    }
 
     event_loop
         .handle()
         .insert_source(
             smithay::reexports::calloop::timer::Timer::from_duration(Duration::from_millis(16)),
             |_, _, state| {
+                if let Some(control) = state.control.as_mut() {
+                    control.pump(&mut state.display.handle(), &mut state.albox);
+                }
                 let _ = state.display.dispatch_clients(&mut state.albox);
                 let _ = state.display.flush_clients();
                 state.albox.drain_disconnects();
-                state.launcher.tick(&mut state.display.handle(), &mut state.albox);
+                state
+                    .launcher
+                    .tick(&mut state.display.handle(), &mut state.albox);
                 if state.active {
                     if let Some(drm) = state.drm.as_mut() {
                         if let Err(error) = drm.render_and_queue(&mut state.albox) {
@@ -306,6 +334,7 @@ struct BoardState {
     handle: LoopHandle<'static, BoardState>,
     drm_generation: u64,
     flip_id: u64,
+    control: Option<Control>,
     launcher: Supervisor,
 }
 
@@ -349,9 +378,9 @@ impl BoardState {
             .open(card, OFlags::RDWR | OFlags::CLOEXEC)
             .map_err(|e| format!("reopen {}: {e}", card.display()))?;
         let dh = self.display.handle();
-        let (mut drm, notifier) =
-            DrmBoard::new(card, fd, &mut self.albox, &dh, self.flip_id)?;
-        self.albox.configure_output(drm.mode_size(), drm.mode_refresh());
+        let (mut drm, notifier) = DrmBoard::new(card, fd, &mut self.albox, &dh, self.flip_id)?;
+        self.albox
+            .configure_output(drm.mode_size(), drm.mode_refresh());
         println!(
             "BOARD_SEAT_REACQUIRE connector={} gpu={} dev_t={} next_flip={}",
             drm.connector_name(),

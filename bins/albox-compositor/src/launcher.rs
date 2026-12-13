@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::control::{ControlConfig, DEFAULT_SOCKET};
 use albox_compositor_core::AlboxState;
 use serde::Deserialize;
 use smithay::reexports::wayland_server::DisplayHandle;
@@ -65,11 +66,35 @@ pub struct AppSpec {
     pub restart: RestartPolicy,
 }
 
+/// What the config file asks of the compositor: the apps it starts itself (PoC mode),
+/// or, with `[control]`, managed mode: no apps, no public socket, clients minted by the
+/// one trusted control peer.
+#[derive(Debug, Default, PartialEq)]
+pub struct Config {
+    pub apps: Vec<AppSpec>,
+    pub control: Option<ControlConfig>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
     #[serde(default)]
     apps: Vec<App>,
+    control: Option<ControlSection>,
+    public_socket: Option<PublicSocket>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlSection {
+    socket: Option<PathBuf>,
+    uid: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicSocket {
+    enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -84,16 +109,48 @@ struct App {
     restart: RestartPolicy,
 }
 
-/// Parses the config text into the ordered app list (zero or more entries).
-pub fn parse(text: &str) -> Result<Vec<AppSpec>, String> {
+/// Parses the config text: the ordered app list (zero or more entries) and the optional
+/// managed-mode `[control]` section.
+pub fn parse_config(text: &str) -> Result<Config, String> {
     let file: ConfigFile = toml::from_str(text).map_err(|e| e.to_string().replace('\n', " "))?;
-    file.apps
+    let control = match file.control {
+        Some(section) => {
+            if !file.apps.is_empty() {
+                return Err(
+                    "[[apps]] cannot be combined with [control]: managed mode starts no apps"
+                        .into(),
+                );
+            }
+            if file.public_socket.is_some_and(|p| p.enabled) {
+                return Err(
+                    "[public_socket] enabled=true cannot be combined with [control]".into(),
+                );
+            }
+            Some(ControlConfig {
+                socket: section.socket.unwrap_or_else(|| DEFAULT_SOCKET.into()),
+                uid: section.uid,
+            })
+        }
+        None if file.public_socket.is_some() => {
+            return Err("[public_socket] is only valid together with [control]".into());
+        }
+        None => None,
+    };
+    let apps = file
+        .apps
         .into_iter()
         .map(|app| {
             if !Path::new(&app.command).is_absolute() {
-                return Err(format!("command {:?} must be an absolute path", app.command));
+                return Err(format!(
+                    "command {:?} must be an absolute path",
+                    app.command
+                ));
             }
-            if let Some(key) = app.env.keys().find(|k| k.is_empty() || k.contains(['=', '\0'])) {
+            if let Some(key) = app
+                .env
+                .keys()
+                .find(|k| k.is_empty() || k.contains(['=', '\0']))
+            {
                 return Err(format!("invalid env name {key:?}"));
             }
             Ok(AppSpec {
@@ -103,7 +160,14 @@ pub fn parse(text: &str) -> Result<Vec<AppSpec>, String> {
                 restart: app.restart,
             })
         })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    Ok(Config { apps, control })
+}
+
+/// The app list of a PoC-mode config.
+#[cfg(test)]
+pub fn parse(text: &str) -> Result<Vec<AppSpec>, String> {
+    parse_config(text).map(|config| config.apps)
 }
 
 /// Why the config could not be used; the marker line is already printed.
@@ -117,11 +181,14 @@ pub enum ConfigError {
 /// `override_vars` are tried in order; the first set one wins over entry 0's command.
 /// An explicit `ALBOX_COMPOSITOR_CONFIG` that is missing or unreadable, or any invalid
 /// file, is fatal; only an absent default file runs app-less.
-pub fn load(override_vars: &[&str]) -> Result<Vec<AppSpec>, ConfigError> {
+pub fn load(override_vars: &[&str]) -> Result<Config, ConfigError> {
     let explicit = env::var_os(CONFIG_ENV);
-    let path = explicit.as_ref().map(PathBuf::from).unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG));
+    let path = explicit
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG));
     let file = match std::fs::read_to_string(&path) {
-        Ok(text) => parse(&text).map_err(|reason| {
+        Ok(text) => parse_config(&text).map_err(|reason| {
             eprintln!("CONFIG_INVALID path={} reason={reason}", path.display());
             ConfigError::Invalid
         })?,
@@ -130,36 +197,72 @@ pub fn load(override_vars: &[&str]) -> Result<Vec<AppSpec>, ConfigError> {
             if explicit.is_some() {
                 return Err(ConfigError::Missing);
             }
-            Vec::new()
+            Config::default()
         }
         Err(e) => {
             eprintln!("CONFIG_INVALID path={} reason={e}", path.display());
             return Err(ConfigError::Invalid);
         }
     };
-    let override_var = override_vars.iter().find_map(|v| env::var_os(v).map(|p| (*v, p)));
+    if let Some(control) = file.control {
+        // Managed mode starts nothing itself, so a program override has nothing to replace.
+        if let Some(var) = override_vars.iter().find(|v| env::var_os(v).is_some()) {
+            eprintln!("MANAGED_OVERRIDE_IGNORED var={var}");
+        }
+        println!(
+            "CONTROL_CONFIG socket={} uid={}",
+            control.socket.display(),
+            control.uid
+        );
+        return Ok(Config {
+            apps: Vec::new(),
+            control: Some(control),
+        });
+    }
+    let override_var = override_vars
+        .iter()
+        .find_map(|v| env::var_os(v).map(|p| (*v, p)));
     let source = match &override_var {
         Some((var, _)) => format!("env:{var}"),
         None => path.display().to_string(),
     };
-    let apps = resolve(file, override_var.map(|(_, p)| p), env::var_os("ALBOX_LAUNCHER_ARGS"));
+    let apps = resolve(
+        file.apps,
+        override_var.map(|(_, p)| p),
+        env::var_os("ALBOX_LAUNCHER_ARGS"),
+    );
     if apps.is_empty() {
         println!("LAUNCHER_CONFIG none");
     }
     for (index, app) in apps.iter().enumerate() {
-        println!("LAUNCHER_CONFIG source={source} index={index} program={:?}", app.program);
+        println!(
+            "LAUNCHER_CONFIG source={source} index={index} program={:?}",
+            app.program
+        );
     }
-    Ok(apps)
+    Ok(Config {
+        apps,
+        control: None,
+    })
 }
 
 /// An override replaces only entry 0's program and args (creating entry 0 when the file
 /// has none); entry 0's env/restart and entries 1.. stay as configured.
-fn resolve(mut apps: Vec<AppSpec>, program: Option<OsString>, args: Option<OsString>) -> Vec<AppSpec> {
+fn resolve(
+    mut apps: Vec<AppSpec>,
+    program: Option<OsString>,
+    args: Option<OsString>,
+) -> Vec<AppSpec> {
     let Some(program) = program else {
         return apps;
     };
     let args = args
-        .map(|v| v.to_string_lossy().split_whitespace().map(OsString::from).collect())
+        .map(|v| {
+            v.to_string_lossy()
+                .split_whitespace()
+                .map(OsString::from)
+                .collect()
+        })
         .unwrap_or_default();
     match apps.first_mut() {
         Some(first) => {
@@ -236,7 +339,10 @@ impl Supervisor {
                 next_spawn: Some(Instant::now()),
             })
             .collect();
-        Self { entries, runtime: runtime.to_path_buf() }
+        Self {
+            entries,
+            runtime: runtime.to_path_buf(),
+        }
     }
 
     #[cfg(feature = "host")]
@@ -277,7 +383,10 @@ impl Supervisor {
             }
             if kiosk && state.shell.trusted_identity().is_some() {
                 state.clear_launcher();
-                println!("LAUNCHER_CLEARED focus={}", state.keyboard_focus_is_launcher());
+                println!(
+                    "LAUNCHER_CLEARED focus={}",
+                    state.keyboard_focus_is_launcher()
+                );
             }
             let status = reap(&entry.handle);
             let failed = !exited || status.is_none_or(|s| !s.success());
@@ -288,7 +397,10 @@ impl Supervisor {
                     status.map_or("unknown".into(), describe)
                 );
             } else {
-                eprintln!("APP_DISCONNECTED index={index} program={}", entry.handle.program);
+                eprintln!(
+                    "APP_DISCONNECTED index={index} program={}",
+                    entry.handle.program
+                );
             }
             entry.next_spawn = should_restart(entry.spec.restart, failed).then(|| entry.schedule());
         }
@@ -302,9 +414,15 @@ impl Supervisor {
                 Ok(child) => {
                     let pid = child.id();
                     if kiosk {
-                        println!("LAUNCHER_SPAWNED pid={pid} index=0 program={}", entry.handle.program);
+                        println!(
+                            "LAUNCHER_SPAWNED pid={pid} index=0 program={}",
+                            entry.handle.program
+                        );
                     } else {
-                        println!("APP_SPAWNED index={index} program={} pid={pid}", entry.handle.program);
+                        println!(
+                            "APP_SPAWNED index={index} program={} pid={pid}",
+                            entry.handle.program
+                        );
                     }
                     *entry.handle.child.lock().unwrap() = Some(child);
                 }
@@ -313,7 +431,8 @@ impl Supervisor {
                         "APP_SPAWN_FAILED index={index} program={} reason={reason}",
                         entry.handle.program
                     );
-                    entry.next_spawn = should_restart(entry.spec.restart, true).then(|| entry.schedule());
+                    entry.next_spawn =
+                        should_restart(entry.spec.restart, true).then(|| entry.schedule());
                 }
             }
         }
@@ -329,7 +448,11 @@ impl Entry {
         let delay = backoff(self.failures);
         self.failures += 1;
         if self.handle.index == 0 {
-            println!("LAUNCHER_RESTART_IN ms={} index=0 program={}", delay.as_millis(), self.handle.program);
+            println!(
+                "LAUNCHER_RESTART_IN ms={} index=0 program={}",
+                delay.as_millis(),
+                self.handle.program
+            );
         } else {
             println!(
                 "APP_RESTART_IN index={} program={} ms={}",
@@ -370,9 +493,12 @@ fn spawn(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     if !kiosk {
-        return command.spawn().map_err(|e| format!("{:?}: {e}", spec.program));
+        return command
+            .spawn()
+            .map_err(|e| format!("{:?}: {e}", spec.program));
     }
-    let (client_stream, child_stream) = UnixStream::pair().map_err(|e| format!("socketpair: {e}"))?;
+    let (client_stream, child_stream) =
+        UnixStream::pair().map_err(|e| format!("socketpair: {e}"))?;
     let child_fd = OwnedFd::from(child_stream);
     let raw = child_fd.as_raw_fd();
     command.env("WAYLAND_SOCKET", "3");
@@ -390,7 +516,9 @@ fn spawn(
             }
         });
     }
-    let mut child = command.spawn().map_err(|e| format!("{:?}: {e}", spec.program))?;
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("{:?}: {e}", spec.program))?;
     drop(child_fd);
     match display.insert_client(client_stream, Arc::new(state.client_state())) {
         Ok(client) => {
@@ -476,7 +604,11 @@ restart = "never"
         let policies: Vec<_> = apps.iter().map(|a| a.restart).collect();
         assert_eq!(
             policies,
-            [RestartPolicy::Always, RestartPolicy::OnFailure, RestartPolicy::Never]
+            [
+                RestartPolicy::Always,
+                RestartPolicy::OnFailure,
+                RestartPolicy::Never
+            ]
         );
     }
 
@@ -532,6 +664,43 @@ restart = "never"
     }
 
     #[cfg(feature = "host")]
+    #[test]
+    fn control_section_selects_managed_mode() {
+        let config =
+            parse_config("[control]\nuid = 990\n[public_socket]\nenabled = false\n").unwrap();
+        assert!(config.apps.is_empty());
+        assert_eq!(
+            config.control,
+            Some(ControlConfig {
+                socket: DEFAULT_SOCKET.into(),
+                uid: 990
+            })
+        );
+        let config = parse_config("[control]\nuid = 1\nsocket = \"/tmp/c.sock\"\n").unwrap();
+        assert_eq!(config.control.unwrap().socket, PathBuf::from("/tmp/c.sock"));
+    }
+
+    #[test]
+    fn poc_config_has_no_control() {
+        assert_eq!(parse_config("").unwrap(), Config::default());
+        let config = parse_config("[[apps]]\ncommand = \"/bin/true\"\n").unwrap();
+        assert_eq!(config.apps.len(), 1);
+        assert!(config.control.is_none());
+    }
+
+    #[test]
+    fn managed_mode_rejects_apps_and_public_socket() {
+        for text in [
+            "[control]\nuid = 1\n[[apps]]\ncommand = \"/bin/true\"\n",
+            "[control]\nuid = 1\n[public_socket]\nenabled = true\n",
+            "[public_socket]\nenabled = false\n",
+            "[control]\n",
+            "[control]\nuid = 1\nbogus = 2\n",
+        ] {
+            assert!(parse_config(text).is_err(), "{text}");
+        }
+    }
+
     #[test]
     fn trust_flag_never_applies_to_managed_launcher() {
         assert!(trust_first_client(true, false, false));

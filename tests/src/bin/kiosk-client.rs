@@ -276,11 +276,11 @@ fn main() {
     }
     file.write_all(&pixels).unwrap();
     let qh = queue.handle();
-    let pool = app
-        .shm
-        .clone()
-        .expect("wl_shm")
-        .create_pool(file.as_fd(), width * height * 4, &qh, ());
+    let pool =
+        app.shm
+            .clone()
+            .expect("wl_shm")
+            .create_pool(file.as_fd(), width * height * 4, &qh, ());
     let buffer = pool.create_buffer(
         0,
         width,
