@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use albox_compositor_core::{dispatch_evdev_key, AlboxState, SharedState};
+use albox_compositor_core::{AlboxState, SharedState};
 use smithay::backend::drm::{DrmDeviceNotifier, DrmEvent};
 use smithay::backend::input::{InputEvent, KeyboardKeyEvent};
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
@@ -18,7 +18,7 @@ use smithay::reexports::wayland_server::Display;
 
 use super::drm::DrmBoard;
 use crate::control::Control;
-use crate::launcher::{Config, Supervisor, SOCKET_NAME, TERMINATE};
+use crate::launcher::{arm_recovery, Config, Supervisor, SOCKET_NAME, TERMINATE};
 
 pub struct SessionLifetime {
     pub session: LibSeatSession,
@@ -104,6 +104,7 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
             std::path::Path::new(&std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default()),
         ),
     };
+    arm_recovery(&mut state.albox, config.recovery);
     let (drm, notifier) =
         DrmBoard::new(&card, drm_fd, &mut state.albox, &state.display.handle(), 0)?;
     state
@@ -158,7 +159,7 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
                 }
                 let time = state.start.elapsed().as_millis() as u32;
                 let focused = state.albox.keyboard_focus_is_launcher();
-                let routed = dispatch_evdev_key(&mut state.albox, code, key_state, time);
+                let routed = crate::launcher::dispatch_key(&mut state.albox, code, key_state, time);
                 println!(
                     "BOARD_INPUT_KEY xkb={xkb} evdev={code} state={key_state:?} active={} focused={focused} routed={routed}",
                     state.active

@@ -823,3 +823,113 @@ fn kiosk_layers_labelled_apps_above_launcher_and_error_hides_all() {
     assert_eq!(harness.state.mapped_surfaces().len(), 2);
     println!("KIOSK_APP_LAYERING PASS");
 }
+
+const CTRL: u32 = 29;
+const ALT: u32 = 56;
+const SHIFT: u32 = 42;
+const BACKSPACE: u32 = 14;
+
+fn press_release(state: &mut AlboxState, hold: &[u32], key: u32) {
+    for m in hold {
+        dispatch_evdev_key(state, *m, KeyState::Pressed, 100);
+    }
+    dispatch_evdev_key(state, key, KeyState::Pressed, 101);
+    dispatch_evdev_key(state, key, KeyState::Released, 102);
+    for m in hold {
+        dispatch_evdev_key(state, *m, KeyState::Released, 103);
+    }
+}
+
+fn recovery_harness(
+    name: &str,
+    chord: &str,
+) -> (
+    Harness,
+    SurfaceClient,
+    std::path::PathBuf,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let flag = dir.path().join("stop");
+    let mut harness = Harness::new(name);
+    harness.state.recovery = Some(albox_compositor_core::Recovery::new(
+        albox_compositor_core::Chord::parse(chord).unwrap(),
+        flag.clone(),
+    ));
+    harness.trust_next(true);
+    let mut launcher = SurfaceClient::connect(&mut harness);
+    launcher.init_surfaces(&mut harness, "recovery launcher");
+    assert!(launcher.wait_for(&mut harness, |o| o.configured
+        && o.frame_done
+        && o.enter > 0));
+    (harness, launcher, flag, dir)
+}
+
+#[test]
+fn recovery_chord_stops_and_is_not_delivered() {
+    // The chord key is Escape, which a focused launcher would normally receive.
+    let (mut harness, mut launcher, flag, _dir) =
+        recovery_harness("albox-recovery-stop", "ctrl+alt+shift+esc");
+    press_release(&mut harness.state, &[CTRL, ALT, SHIFT], EVDEV_BACK);
+    for _ in 0..30 {
+        launcher.dispatch(&mut harness);
+    }
+    assert!(flag.exists(), "stop flag written");
+    assert!(harness.state.stop_requested);
+    assert!(
+        launcher.observed.lock().unwrap().keys.is_empty(),
+        "chord key reached a client"
+    );
+    println!("RECOVERY_CHORD_STOPS PASS");
+}
+
+#[test]
+fn recovery_default_chord_and_unwritable_flag_still_stops() {
+    let mut harness = Harness::new("albox-recovery-default");
+    let chord = albox_compositor_core::Chord::parse(albox_compositor_core::DEFAULT_CHORD).unwrap();
+    harness.state.recovery = Some(albox_compositor_core::Recovery::new(
+        chord,
+        "/nonexistent-dir/stop".into(),
+    ));
+    press_release(&mut harness.state, &[CTRL, ALT, SHIFT], BACKSPACE);
+    assert!(
+        harness.state.stop_requested,
+        "shutdown proceeds on write failure"
+    );
+}
+
+#[test]
+fn recovery_chord_near_miss_does_nothing() {
+    let (mut harness, mut launcher, flag, _dir) =
+        recovery_harness("albox-recovery-miss", "ctrl+alt+shift+esc");
+    press_release(&mut harness.state, &[CTRL, ALT], EVDEV_BACK); // missing shift
+    press_release(&mut harness.state, &[CTRL, SHIFT], EVDEV_BACK); // missing alt
+    press_release(&mut harness.state, &[CTRL, ALT, SHIFT], EVDEV_ENTER); // wrong key
+    press_release(&mut harness.state, &[], EVDEV_BACK); // key alone
+    for _ in 0..30 {
+        launcher.dispatch(&mut harness);
+    }
+    assert!(!flag.exists());
+    assert!(!harness.state.stop_requested);
+    // The near-miss Escape presses are ordinary keys and still reach the launcher.
+    assert!(!launcher.observed.lock().unwrap().keys.is_empty());
+    println!("RECOVERY_CHORD_NEAR_MISS PASS");
+}
+
+#[test]
+fn recovery_chord_parse() {
+    use albox_compositor_core::Chord;
+    for bad in [
+        "",
+        "ctrl+alt",
+        "ctrl+ctrl+esc",
+        "esc+home",
+        "ctrl+nokey",
+        "key0",
+        "key29",
+    ] {
+        assert!(Chord::parse(bad).is_err(), "{bad}");
+    }
+    assert!(Chord::parse("key116").is_ok());
+    assert!(Chord::parse("Ctrl+Alt+Shift+Backspace").is_ok());
+}

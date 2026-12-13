@@ -133,6 +133,10 @@ pub struct AlboxState {
     pub launcher_focus_serial: Option<Serial>,
     pub disconnects: Arc<std::sync::Mutex<Vec<ClientId>>>,
     pub kiosk_mode: bool,
+    /// Recovery chord recogniser; `None` leaves every key path unchanged.
+    pub recovery: Option<crate::input::Recovery>,
+    /// Set when the recovery chord fired; the backend turns it into a clean shutdown.
+    pub stop_requested: bool,
     /// Escaped reason of the compositor-owned error screen, when shown.
     error: Option<String>,
     client_labels: std::collections::HashMap<ClientId, String>,
@@ -195,6 +199,8 @@ impl AlboxState {
             launcher_focus_serial: None,
             disconnects: Arc::new(std::sync::Mutex::new(Vec::new())),
             kiosk_mode: false,
+            recovery: None,
+            stop_requested: false,
             error: None,
             client_labels: std::collections::HashMap::new(),
             #[cfg(feature = "drm")]

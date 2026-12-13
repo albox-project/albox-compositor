@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use super::shell_element::{ErrorLayer, ShellElement};
 use crate::control::Control;
 use crate::launcher::{self, Config, Supervisor, SOCKET_NAME, TERMINATE};
-use albox_compositor_core::{dispatch_evdev_key, AlboxState, ClientState, RuntimeDir, SharedState};
+use albox_compositor_core::{AlboxState, ClientState, RuntimeDir, SharedState};
 use smithay::backend::input::{InputEvent, KeyState, KeyboardKeyEvent};
 use smithay::backend::renderer::element::surface::{
     render_elements_from_surface_tree, WaylandSurfaceRenderElement,
@@ -51,6 +51,7 @@ pub fn run(config: Config) {
     let disconnects = client_state.disconnects.clone();
     let mut state = AlboxState::new(&display.handle(), shared.clone());
     state.disconnects = disconnects;
+    launcher::arm_recovery(&mut state, config.recovery);
 
     let (mut backend, mut window) = winit::init::<GlesRenderer>().expect("winit backend");
     let headless = env::var_os("ALBOX_HEADLESS_HOST").is_some();
@@ -146,7 +147,7 @@ pub fn run(config: Config) {
             let mut bytes = [0u8; 2];
             match file.read(&mut bytes) {
                 Ok(2) => {
-                    dispatch_evdev_key(
+                    launcher::dispatch_key(
                         &mut state,
                         bytes[0] as u32,
                         if bytes[1] == 1 {
@@ -296,7 +297,7 @@ fn apply_winit_event(state: &mut AlboxState, event: WinitEvent, start: Option<&I
         WinitEvent::Input(InputEvent::Keyboard { event }) => {
             let code = event.key_code().raw() - 8;
             let time = start.map(|s| s.elapsed().as_millis() as u32).unwrap_or(0);
-            dispatch_evdev_key(state, code, event.state(), time);
+            launcher::dispatch_key(state, code, event.state(), time);
         }
         WinitEvent::Focus(false) => state.set_host_focus_gate(Some(false)),
         WinitEvent::Focus(true) => state.set_host_focus_gate(Some(true)),

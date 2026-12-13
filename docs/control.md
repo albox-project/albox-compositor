@@ -28,3 +28,20 @@ Host tests print `CONTROL_READY_EPOCH PASS`, `MANAGED_LABEL_DENY PASS` and
 `CONTROL_DISCONNECT_RESETS PASS`, `ERROR_SCREEN_NO_CLIENT PASS` and
 `LAUNCHER_LABEL_FOCUS PASS` (`cargo test --workspace --locked -- --nocapture`).
 The foreign-uid case configures a control uid that differs from the test's own uid.
+
+## Recovery chord
+
+`[recovery]` (optional keys `chord`, `stop_flag`) arms a reserved key chord. It is on by
+default in managed mode (`[control]`) and off in PoC mode unless `[recovery]` is present.
+
+- `chord` default `ctrl+alt+shift+backspace`: any of `ctrl`, `alt`, `shift` plus exactly one
+  key (`backspace`, `esc`, `delete`, `home`, `menu`, `enter` or `key<evdev code>` for a
+  remote key). The held modifiers must match exactly; a missing or extra modifier or a
+  different key does nothing. A bad chord is a config error.
+- The chord key press and release are consumed by the compositor and never reach a client.
+- On the chord the compositor writes `stop_flag` (default `/run/albox/stop`; the directory
+  must exist and be writable by the compositor user) and then takes the same clean shutdown
+  as SIGTERM. A write failure is logged (`RECOVERY_STOP_FLAG_FAILED`) and shutdown still
+  proceeds. The init wrapper must not respawn while the flag exists.
+
+Host tests print `RECOVERY_CHORD_STOPS PASS` and `RECOVERY_CHORD_NEAR_MISS PASS`.

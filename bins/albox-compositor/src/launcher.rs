@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::control::{ControlConfig, DEFAULT_SOCKET};
-use albox_compositor_core::AlboxState;
+use albox_compositor_core::{AlboxState, Chord, Recovery, DEFAULT_CHORD, DEFAULT_STOP_FLAG};
 use serde::Deserialize;
+use smithay::backend::input::KeyState;
 use smithay::reexports::wayland_server::DisplayHandle;
 
 pub const SOCKET_NAME: &str = "albox-compositor-0";
@@ -39,6 +40,20 @@ pub fn install_signal_handlers() {
         signal(2, on_signal);
         signal(15, on_signal);
     }
+}
+
+/// Arms the recovery chord on `state` when the config asks for it.
+pub fn arm_recovery(state: &mut AlboxState, recovery: Option<(Chord, PathBuf)>) {
+    state.recovery = recovery.map(|(chord, flag)| Recovery::new(chord, flag));
+}
+
+/// Routes one evdev key and turns a fired recovery chord into the clean shutdown.
+pub fn dispatch_key(state: &mut AlboxState, code: u32, key_state: KeyState, time: u32) -> bool {
+    let routed = albox_compositor_core::dispatch_evdev_key(state, code, key_state, time);
+    if state.stop_requested {
+        TERMINATE.store(true, Ordering::SeqCst);
+    }
+    routed
 }
 
 extern "C" {
@@ -73,6 +88,8 @@ pub struct AppSpec {
 pub struct Config {
     pub apps: Vec<AppSpec>,
     pub control: Option<ControlConfig>,
+    /// Recovery chord and stop-flag path: on in managed mode, or when `[recovery]` is set.
+    pub recovery: Option<(Chord, PathBuf)>,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +99,14 @@ struct ConfigFile {
     apps: Vec<App>,
     control: Option<ControlSection>,
     public_socket: Option<PublicSocket>,
+    recovery: Option<RecoverySection>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoverySection {
+    chord: Option<String>,
+    stop_flag: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -136,6 +161,21 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         }
         None => None,
     };
+    let recovery = match (&control, file.recovery) {
+        (None, None) => None,
+        (_, section) => {
+            let section = section.unwrap_or(RecoverySection {
+                chord: None,
+                stop_flag: None,
+            });
+            Some((
+                Chord::parse(section.chord.as_deref().unwrap_or(DEFAULT_CHORD))?,
+                section
+                    .stop_flag
+                    .unwrap_or_else(|| DEFAULT_STOP_FLAG.into()),
+            ))
+        }
+    };
     let apps = file
         .apps
         .into_iter()
@@ -161,7 +201,11 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
             })
         })
         .collect::<Result<_, String>>()?;
-    Ok(Config { apps, control })
+    Ok(Config {
+        apps,
+        control,
+        recovery,
+    })
 }
 
 /// The app list of a PoC-mode config.
@@ -217,6 +261,7 @@ pub fn load(override_vars: &[&str]) -> Result<Config, ConfigError> {
         return Ok(Config {
             apps: Vec::new(),
             control: Some(control),
+            recovery: file.recovery,
         });
     }
     let override_var = override_vars
@@ -243,6 +288,7 @@ pub fn load(override_vars: &[&str]) -> Result<Config, ConfigError> {
     Ok(Config {
         apps,
         control: None,
+        recovery: file.recovery,
     })
 }
 
@@ -646,6 +692,49 @@ restart = "never"
         assert_eq!(resolve(file.clone(), None, None), file);
         assert_eq!(resolve(Vec::new(), Some("/o".into()), None).len(), 1);
         assert!(resolve(Vec::new(), None, None).is_empty());
+    }
+
+    #[test]
+    fn recovery_config_is_managed_default_or_explicit() {
+        assert_eq!(parse_config("").unwrap().recovery, None);
+        let managed = parse_config("[control]\nuid=1").unwrap().recovery.unwrap();
+        assert_eq!(managed.1, PathBuf::from(DEFAULT_STOP_FLAG));
+        let poc = parse_config("[recovery]\nchord=\"ctrl+alt+shift+key116\"\nstop_flag=\"/t/s\"")
+            .unwrap()
+            .recovery
+            .unwrap();
+        assert_eq!(poc.1, PathBuf::from("/t/s"));
+        assert!(parse_config("[recovery]\nchord=\"bogus\"").is_err());
+        assert!(parse_config("[recovery]\nx=1").is_err());
+    }
+
+    #[test]
+    fn dispatch_key_turns_fired_chord_into_terminate() {
+        use albox_compositor_core::SharedState;
+        use smithay::reexports::wayland_server::Display;
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("stop");
+        let display: Display<AlboxState> = Display::new().unwrap();
+        let mut state = AlboxState::new(&display.handle(), SharedState::new());
+        arm_recovery(
+            &mut state,
+            Some((Chord::parse("ctrl+alt+shift+esc").unwrap(), flag.clone())),
+        );
+        TERMINATE.store(false, Ordering::SeqCst);
+        // Near miss (no shift): nothing fires.
+        for code in [29, 56, 1] {
+            dispatch_key(&mut state, code, KeyState::Pressed, 0);
+        }
+        assert!(!TERMINATE.load(Ordering::SeqCst));
+        assert!(!flag.exists());
+        dispatch_key(&mut state, 1, KeyState::Released, 0);
+        // Full chord: terminate requested and flag written.
+        for code in [42, 1] {
+            dispatch_key(&mut state, code, KeyState::Pressed, 0);
+        }
+        assert!(TERMINATE.load(Ordering::SeqCst));
+        assert!(flag.exists());
+        TERMINATE.store(false, Ordering::SeqCst);
     }
 
     #[test]
