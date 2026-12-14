@@ -90,6 +90,7 @@ impl Control {
     /// Service the control socket without blocking: handle a pending request or
     /// disconnect on the live session, then accept a new connection if none.
     pub fn pump(&mut self, dh: &mut DisplayHandle, state: &mut AlboxState) {
+        self.prune_disconnected(state);
         while let Some(session) = &self.session {
             if !readable(session.conn.stream().as_fd().as_raw_fd()) {
                 break;
@@ -104,6 +105,23 @@ impl Control {
         }
         if self.session.is_none() {
             self.accept_one();
+        }
+    }
+
+    /// Forget minted clients after Wayland has processed their disconnects.
+    fn prune_disconnected(&mut self, state: &mut AlboxState) {
+        state.drain_disconnects();
+        if let Some(session) = &mut self.session {
+            session
+                .minted
+                .retain(|(id, _)| state.client_label(id).is_some());
+            if session
+                .launcher
+                .as_ref()
+                .is_some_and(|id| state.client_label(id).is_none())
+            {
+                session.launcher = None;
+            }
         }
     }
 
@@ -444,6 +462,52 @@ mod tests {
         assert_eq!(bad_label, "bad_request");
         assert_eq!(bad_kind, "bad_request");
         println!("MANAGED_LABEL_DENY PASS");
+    }
+
+    #[test]
+    fn launcher_disconnect_frees_slot() {
+        let mut rig = rig(my_uid());
+        let (retry_tx, retry_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let path = rig.path.clone();
+        let handle = thread::spawn(move || {
+            let mut c = connect(&path);
+            epoch_of(&mut c);
+            let launcher = mint(&mut c, "launcher", "launcher").unwrap();
+            drop(launcher);
+            retry_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let result = mint(&mut c, "launcher-again", "launcher").map(|_| ());
+            done_tx.send(result).unwrap();
+        });
+        let mut saw_launcher = false;
+        for _ in 0..50 {
+            rig.pump();
+            if rig.state.shell.trusted_identity().is_some() {
+                saw_launcher = true;
+            } else if saw_launcher {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(saw_launcher, "launcher mint was processed");
+        retry_tx.send(()).unwrap();
+        let result = loop {
+            match done_rx.try_recv() {
+                Ok(result) => break result,
+                Err(mpsc::TryRecvError::Disconnected) => panic!("mint worker disconnected"),
+                Err(mpsc::TryRecvError::Empty) => {
+                    rig.pump();
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+        };
+        handle.join().unwrap();
+        assert!(
+            result.is_ok(),
+            "launcher slot freed on disconnect: {result:?}"
+        );
+        assert!(rig.state.shell.trusted_identity().is_some());
+        println!("LAUNCHER_DISCONNECT_FREES_SLOT PASS");
     }
 
     #[test]
