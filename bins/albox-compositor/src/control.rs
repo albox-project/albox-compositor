@@ -490,6 +490,10 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         assert!(saw_launcher, "launcher mint was processed");
+        assert!(
+            rig.state.shell.trusted_identity().is_none(),
+            "launcher disconnect cleared trusted identity"
+        );
         retry_tx.send(()).unwrap();
         let result = loop {
             match done_rx.try_recv() {
