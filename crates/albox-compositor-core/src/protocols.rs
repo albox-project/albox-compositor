@@ -75,18 +75,23 @@ impl CompositorHandler for AlboxState {
             .trusted_identity()
             .map(|identity| identity.matches_surface(surface))
             .unwrap_or(false);
-        if mapped && !self.mapped.iter().any(|existing| existing == surface) {
+        let was_mapped = self.mapped.iter().any(|existing| existing == surface);
+        if mapped && !was_mapped {
             self.mapped.push(surface.clone());
+            if trusted {
+                self.shared.record("launcher_buffer_mapped");
+                println!("LAUNCHER_BUFFER_MAPPED");
+            }
         }
         if !mapped {
             // A NULL-buffer commit before the first buffer is the normal
             // xdg-shell handshake (winit sends one before waiting for the
             // configure); only a commit after a mapped buffer is an unmap.
-            let was_mapped = self.mapped.iter().any(|existing| existing == surface);
             self.mapped.retain(|existing| existing != surface);
             if was_mapped {
                 if trusted {
                     self.shared.record("launcher_buffer_unmapped");
+                    println!("LAUNCHER_BUFFER_UNMAPPED");
                 }
                 self.revoke_surface(surface);
             }
@@ -115,6 +120,7 @@ impl XdgShellHandler for AlboxState {
         let trusted = self.register_toplevel(&surface);
         if trusted {
             self.shared.record("launcher_toplevel");
+            println!("LAUNCHER_TOPLEVEL");
             self.configure_launcher();
         } else {
             surface.send_configure();

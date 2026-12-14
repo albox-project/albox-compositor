@@ -706,6 +706,9 @@ fn initial_empty_commit_keeps_trust_and_real_unmap_revokes_it() {
         "rendered once mapped"
     );
     assert!(harness.state.launcher_sample_pixel.is_some());
+    let events = harness.state.shared.events();
+    assert!(events.iter().any(|event| event == "launcher_toplevel"));
+    assert!(events.iter().any(|event| event == "launcher_buffer_mapped"));
 
     launcher.unmap();
     let leave = launcher.observed.lock().unwrap().leave;
@@ -716,6 +719,12 @@ fn initial_empty_commit_keeps_trust_and_real_unmap_revokes_it() {
     assert!(harness.state.mapped_surfaces().is_empty());
     assert!(harness.state.launcher_sample_pixel.is_none());
     assert!(!harness.state.keyboard_focus_is_launcher());
+    assert!(harness
+        .state
+        .shared
+        .events()
+        .iter()
+        .any(|event| event == "launcher_buffer_unmapped"));
 }
 
 /// Size of the wl_shm buffer the server currently holds for the first mapped surface.

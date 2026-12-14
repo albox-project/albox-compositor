@@ -112,6 +112,11 @@ impl Control {
     fn prune_disconnected(&mut self, state: &mut AlboxState) {
         state.drain_disconnects();
         if let Some(session) = &mut self.session {
+            for (id, _) in &session.minted {
+                if state.client_label(id).is_none() {
+                    println!("CONTROL_CLIENT_DISCONNECTED id={id:?}");
+                }
+            }
             session
                 .minted
                 .retain(|(id, _)| state.client_label(id).is_some());
@@ -209,6 +214,13 @@ impl Control {
                         kill(dh, &id, &keep);
                         return Err(e);
                     }
+                    println!(
+                        "CONTROL_MINT_CLIENT label={label} kind={}",
+                        match kind {
+                            Kind::Launcher => "launcher",
+                            Kind::App => "app",
+                        }
+                    );
                     state.label_client(id.clone(), label);
                     if kind == Kind::Launcher {
                         state.trust_launcher(id.clone());
@@ -221,6 +233,7 @@ impl Control {
             "show_error" => match msg.payload.get("reason").and_then(Value::as_str) {
                 Some(reason) => {
                     state.show_error(reason);
+                    println!("CONTROL_SHOW_ERROR reason={reason}");
                     session.conn.reply(msg.id, &msg.op, json!({}), None)
                 }
                 None => session.conn.reply_error(
@@ -232,6 +245,7 @@ impl Control {
             },
             "clear_error" => {
                 state.clear_error();
+                println!("CONTROL_CLEAR_ERROR");
                 session.conn.reply(msg.id, &msg.op, json!({}), None)
             }
             _ => session
