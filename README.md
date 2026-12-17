@@ -192,7 +192,7 @@ has been done for this commit: board proof is unverified.
 
 ## App-start config
 
-The compositor starts every program named by `/etc/albox/compositor.toml` (override the path
+The compositor starts every program named by `/etc/albox-compositor/compositor.toml` (override the path
 with `ALBOX_COMPOSITOR_CONFIG`). There is no role: zero or more `[[apps]]` entries, each just a
 program to start, once the output and Wayland socket are ready, in file order:
 
@@ -226,7 +226,7 @@ With `never`/`on-failure` on entry 0 the kiosk can stay blank until an external 
 that entry and is logged per app (`APP_SPAWNED`/`APP_EXITED`/`APP_SPAWN_FAILED`/`APP_RESTART_IN`/
 `APP_REAPED index=N program=...`; entry 0 keeps the `LAUNCHER_*` markers with `index=0`).
 Losing kiosk trust never kills or reschedules helpers. An absent *default*
-`/etc/albox/compositor.toml` logs `CONFIG_MISSING path=...` and runs app-less. An explicit
+`/etc/albox-compositor/compositor.toml` logs `CONFIG_MISSING path=...` and runs app-less. An explicit
 `ALBOX_COMPOSITOR_CONFIG` that is missing or unreadable, or any invalid file, logs
 `CONFIG_MISSING`/`CONFIG_INVALID path=... reason=...` (unknown fields such as `role` are invalid)
 and the process exits 3 before any display, seat or DRM resource is acquired.

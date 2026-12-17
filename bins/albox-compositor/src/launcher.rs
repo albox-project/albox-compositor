@@ -20,7 +20,7 @@ use smithay::backend::input::KeyState;
 use smithay::reexports::wayland_server::DisplayHandle;
 
 pub const SOCKET_NAME: &str = "albox-compositor-0";
-const DEFAULT_CONFIG: &str = "/etc/albox/compositor.toml";
+const DEFAULT_CONFIG: &str = "/etc/albox-compositor/compositor.toml";
 const CONFIG_ENV: &str = "ALBOX_COMPOSITOR_CONFIG";
 const HEALTHY_RUNTIME: Duration = Duration::from_secs(30);
 

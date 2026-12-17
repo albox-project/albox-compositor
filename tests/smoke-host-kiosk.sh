@@ -121,7 +121,7 @@ env -u WAYLAND_SOCKET XDG_RUNTIME_DIR="$rt" WAYLAND_DISPLAY=albox-compositor-0 \
 public_pid=$!
 sleep 1
 kill "$public_pid" 2>/dev/null || true; wait "$public_pid" 2>/dev/null || true
-grep -q 'CONFIG_MISSING path=/etc/albox/compositor.toml' "$log" || { echo "no default CONFIG_MISSING" >&2; cat "$log" >&2; exit 1; }
+grep -q 'CONFIG_MISSING path=/etc/albox-compositor/compositor.toml' "$log" || { echo "no default CONFIG_MISSING" >&2; cat "$log" >&2; exit 1; }
 if grep -q 'LAUNCHER_SPAWNED' "$log" || grep -q 'CLIENT_KEYBOARD_ENTER' "$clog" || grep -q 'pixel=00ff40ff' "$log"; then
   echo "default-missing: public client trusted or app started" >&2; cat "$log" "$clog" >&2; exit 1
 fi
