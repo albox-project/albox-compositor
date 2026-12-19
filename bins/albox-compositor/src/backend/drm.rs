@@ -380,6 +380,8 @@ impl DrmBoard {
         let error = self.error_layer.elements(&mut self.renderer, state, size);
         let error_shown = error.is_some();
         let mut elements: Vec<ShellElement> = error.unwrap_or_default();
+        let selected = state.selected_app_snapshot();
+        let mut app_rendered = false;
         for surface in &surfaces {
             let rendered =
                 render_elements_from_surface_tree::<_, WaylandSurfaceRenderElement<GlesRenderer>>(
@@ -395,6 +397,13 @@ impl DrmBoard {
                 surface,
                 rendered.len()
             );
+            if !rendered.is_empty()
+                && selected
+                    .as_ref()
+                    .is_some_and(|(selected, _, _)| selected == surface)
+            {
+                app_rendered = true;
+            }
             elements.extend(rendered.into_iter().map(ShellElement::from));
         }
         let kind = if error_shown {
@@ -432,9 +441,11 @@ impl DrmBoard {
         drop(frame);
         self.flip_id += 1;
         let id = self.flip_id;
-        self.output
-            .queue_frame(id)
-            .map_err(|e| format!("queue_frame id={id}: {e}"))?;
+        if let Err(error) = self.output.queue_frame(id) {
+            state.queue_app_flip(id, app_rendered, false);
+            return Err(format!("queue_frame id={id}: {error}"));
+        }
+        state.queue_app_flip(id, !error_shown && app_rendered, true);
         self.pending_flip = Some(id);
         self.pending_kind = Some(kind);
         println!(
@@ -451,6 +462,13 @@ impl DrmBoard {
         }
         match self.output.frame_submitted() {
             Ok(Some(id)) => {
+                if self.pending_flip != Some(id) {
+                    state.complete_app_flip(id, false);
+                    self.pending_flip = None;
+                    self.pending_kind = None;
+                    return Err(format!("unexpected flip id={id}"));
+                }
+                state.complete_app_flip(id, true);
                 self.pending_flip = None;
                 let kind = self.pending_kind.take().unwrap_or("UNKNOWN");
                 let time = self.elapsed_millis();
@@ -465,6 +483,7 @@ impl DrmBoard {
             Err(error) => {
                 self.pending_flip = None;
                 self.pending_kind = None;
+                state.complete_app_flip(0, false);
                 Err(format!("frame_submitted: {error}"))
             }
         }

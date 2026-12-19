@@ -12,3 +12,5 @@ pub use input::{
 pub use protocols::{send_frames_surface_tree, ClientState};
 pub use shell::{CompositorShell, LauncherIdentity};
 pub use state::{AlboxState, RuntimeDir, SharedState};
+
+pub use state::AppFlipTracker;

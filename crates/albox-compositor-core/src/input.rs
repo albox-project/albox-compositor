@@ -33,6 +33,7 @@ pub const EVDEV_ENTER: u32 = 28;
 pub const EVDEV_BACK: u32 = 1;
 pub const EVDEV_MENU: u32 = 139;
 pub const EVDEV_HOME: u32 = 102;
+pub const EVDEV_M: u32 = 50;
 
 pub fn keysym_for_evdev_key(code: u32) -> u32 {
     match code {
@@ -43,6 +44,7 @@ pub fn keysym_for_evdev_key(code: u32) -> u32 {
         EVDEV_ENTER => keysyms::KEY_Return,
         EVDEV_BACK => keysyms::KEY_Escape,
         EVDEV_MENU => keysyms::KEY_Menu,
+        EVDEV_M => keysyms::KEY_m,
         _ => keysyms::KEY_NoSymbol,
     }
 }
@@ -72,10 +74,13 @@ pub fn dispatch_evdev_key(
         if key_state == KeyState::Released {
             return true;
         }
-        state.sync_launcher_focus();
+        state.select_launcher();
         return true;
     }
-    if !is_routed_key(code) || !state.keyboard_focus_is_launcher() {
+    if !is_routed_key(code)
+        || !state.keyboard_focus_is_foreground()
+        || (code == EVDEV_M && !state.keyboard_focus_is_launcher())
+    {
         return false;
     }
     let keyboard = state.seat.keyboard();

@@ -15,6 +15,61 @@ use smithay::wayland::shm::ShmState;
 use crate::input::AlboxSeat;
 use crate::shell::{CompositorShell, LauncherIdentity};
 
+/// Pending presentation is valid only for the matching submitted flip.
+pub struct AppFlipTracker<T> {
+    pending: Option<(u64, T)>,
+}
+
+impl<T> Default for AppFlipTracker<T> {
+    fn default() -> Self {
+        Self { pending: None }
+    }
+}
+
+impl<T> AppFlipTracker<T> {
+    pub fn queued(&mut self, id: u64, snapshot: Option<T>) {
+        self.pending = snapshot.map(|snapshot| (id, snapshot));
+    }
+
+    pub fn submitted(&mut self, id: u64) -> Option<T> {
+        let (expected, snapshot) = self.pending.take()?;
+        (expected == id).then_some(snapshot)
+    }
+
+    pub fn cancel(&mut self) {
+        self.pending = None;
+    }
+}
+
+#[cfg(test)]
+mod flip_tests {
+    use super::AppFlipTracker;
+
+    #[test]
+    fn drm_app_presented_only_after_successful_flip() {
+        let mut tracker = AppFlipTracker::<(&str, u64)>::default();
+        assert_eq!(
+            tracker.submitted(1),
+            None,
+            "mint and activation never queue a flip"
+        );
+        tracker.queued(1, None);
+        assert_eq!(tracker.submitted(1), None, "launcher-only frame");
+        tracker.queued(2, Some(("app", 1)));
+        assert_eq!(tracker.submitted(3), None, "stale flip id");
+        tracker.queued(4, Some(("app", 1)));
+        tracker.cancel();
+        assert_eq!(tracker.submitted(4), None, "failed submit");
+        tracker.queued(5, Some(("app", 1)));
+        assert_eq!(
+            tracker.submitted(5),
+            Some(("app", 1)),
+            "retry after failed submit"
+        );
+        assert_eq!(tracker.submitted(5), None, "one completion per flip");
+    }
+}
+
 pub struct RuntimeDir {
     path: PathBuf,
     owned: bool,
@@ -140,6 +195,10 @@ pub struct AlboxState {
     /// Escaped reason of the compositor-owned error screen, when shown.
     error: Option<String>,
     client_labels: std::collections::HashMap<ClientId, String>,
+    foreground: Option<(WlSurface, String, u64)>,
+    activation_epoch: u64,
+    presented_epoch: Option<u64>,
+    app_flip: AppFlipTracker<(WlSurface, u64)>,
     #[cfg(feature = "drm")]
     pub dmabuf_state: Option<smithay::wayland::dmabuf::DmabufState>,
     #[cfg(feature = "drm")]
@@ -203,6 +262,10 @@ impl AlboxState {
             stop_requested: false,
             error: None,
             client_labels: std::collections::HashMap::new(),
+            foreground: None,
+            activation_epoch: 0,
+            presented_epoch: None,
+            app_flip: AppFlipTracker::default(),
             #[cfg(feature = "drm")]
             dmabuf_state: None,
             #[cfg(feature = "drm")]
@@ -269,10 +332,21 @@ impl AlboxState {
         self.client_labels.get(id).map(String::as_str)
     }
 
+    pub fn label_in_use(&self, label: &str) -> bool {
+        self.client_labels
+            .values()
+            .any(|existing| existing == label)
+    }
+
     pub fn drain_disconnects(&mut self) {
         let ids = std::mem::take(&mut *self.disconnects.lock().unwrap());
         for id in ids {
             self.client_labels.remove(&id);
+            if self.foreground.as_ref().is_some_and(|(surface, _, _)| {
+                surface.client().is_none_or(|client| client.id() == id)
+            }) {
+                self.select_launcher();
+            }
             if self
                 .shell
                 .trusted_identity()
@@ -293,6 +367,9 @@ impl AlboxState {
     }
 
     pub fn clear_launcher(&mut self) {
+        self.foreground = None;
+        self.app_flip.cancel();
+        self.presented_epoch = None;
         self.shell.clear_launcher();
         self.launcher_sample_pixel = None;
         self.clear_keyboard_focus();
@@ -302,9 +379,10 @@ impl AlboxState {
     pub fn set_host_focus_gate(&mut self, allowed: Option<bool>) {
         self.host_focus_gate = allowed;
         if allowed == Some(false) {
+            self.invalidate_app_frame();
             self.clear_keyboard_focus();
         } else if allowed == Some(true) {
-            self.focus_configured_launcher();
+            self.focus_foreground();
         }
     }
 
@@ -325,6 +403,13 @@ impl AlboxState {
     pub fn revoke_surface(&mut self, surface: &WlSurface) {
         if self.shell.is_launcher_surface(surface) {
             self.launcher_sample_pixel = None;
+        }
+        if self
+            .foreground
+            .as_ref()
+            .is_some_and(|(selected, _, _)| selected == surface)
+        {
+            self.select_launcher();
         }
         if self.seat.keyboard().current_focus().as_ref() == Some(surface) {
             self.clear_keyboard_focus();
@@ -355,32 +440,171 @@ impl AlboxState {
         }
     }
 
-    pub fn sync_launcher_focus(&mut self) {
-        if self.host_focus_gate == Some(false) {
-            return;
-        }
-        self.focus_configured_launcher();
+    fn valid_surface(&self, surface: &WlSurface) -> bool {
+        surface.alive()
+            && self.mapped.contains(surface)
+            && crate::shell::CompositorShell::surface_is_configured(surface)
     }
 
-    fn focus_configured_launcher(&mut self) {
-        if self.host_focus_gate == Some(false) {
+    pub fn activate_app(&mut self, label: &str) -> Result<(), &'static str> {
+        if !self.kiosk_mode || !self.label_in_use(label) {
+            return Err("app_unavailable");
+        }
+        let clients: Vec<_> = self
+            .client_labels
+            .iter()
+            .filter(|(_, name)| name.as_str() == label)
+            .collect();
+        if clients.len() != 1
+            || self
+                .shell
+                .trusted_identity()
+                .is_some_and(|identity| identity.matches_client(clients[0].0))
+        {
+            return Err("app_unavailable");
+        }
+        let toplevels: Vec<_> = self
+            .xdg_shell_state
+            .toplevel_surfaces()
+            .iter()
+            .filter(|top| {
+                top.alive()
+                    && top
+                        .wl_surface()
+                        .client()
+                        .is_some_and(|client| client.id() == *clients[0].0)
+            })
+            .collect();
+        if toplevels.len() != 1 || !self.valid_surface(toplevels[0].wl_surface()) {
+            return Err("app_unavailable");
+        }
+        let surface = toplevels[0].wl_surface().clone();
+        if self
+            .foreground
+            .as_ref()
+            .is_none_or(|(selected, _, _)| *selected != surface)
+        {
+            self.app_flip.cancel();
+            self.activation_epoch = self.activation_epoch.wrapping_add(1);
+            self.foreground = Some((surface, label.to_owned(), self.activation_epoch));
+        }
+        self.focus_foreground();
+        Ok(())
+    }
+
+    pub fn selected_app_snapshot(&self) -> Option<(WlSurface, String, u64)> {
+        let (surface, label, epoch) = self.foreground.as_ref()?;
+        self.valid_surface(surface)
+            .then(|| (surface.clone(), label.clone(), *epoch))
+    }
+
+    /// The DRM backend calls this only after attempting queue_frame. A failure
+    /// discards the rendered snapshot, rather than treating rendering as a flip.
+    pub fn queue_app_flip(&mut self, id: u64, app_rendered: bool, queued: bool) {
+        self.app_flip.cancel();
+        if queued && app_rendered && self.error.is_none() && self.host_focus_gate != Some(false) {
+            let snapshot = self
+                .selected_app_snapshot()
+                .map(|(surface, _, epoch)| (surface, epoch));
+            self.app_flip.queued(id, snapshot);
+        }
+    }
+
+    /// Consume only the matching successfully submitted flip. A failed submit
+    /// clears the slot so a later successful queue can retry the first frame.
+    pub fn complete_app_flip(&mut self, id: u64, submitted: bool) {
+        if submitted {
+            if let Some((surface, epoch)) = self.app_flip.submitted(id) {
+                self.app_presented(&surface, epoch);
+            }
+        } else {
+            self.app_flip.cancel();
+        }
+    }
+
+    fn invalidate_app_frame(&mut self) {
+        // Interruptions invalidate the queued flip, not the activation. In
+        // particular, an app already presented before an error or focus loss
+        // must not acquire another first-frame marker after recovery.
+        self.app_flip.cancel();
+    }
+
+    pub fn app_presented(&mut self, surface: &WlSurface, epoch: u64) {
+        if self.error.is_none()
+            && self.host_focus_gate != Some(false)
+            && self.presented_epoch != Some(epoch)
+            && self
+                .selected_app_snapshot()
+                .is_some_and(|(selected, _, current)| selected == *surface && current == epoch)
+        {
+            let label = &self.foreground.as_ref().unwrap().1;
+            println!("CONTROL_APP_PRESENTED label={label}");
+            self.shared
+                .record(format!("CONTROL_APP_PRESENTED label={label}"));
+            self.presented_epoch = Some(epoch);
+        }
+    }
+
+    pub fn select_launcher(&mut self) {
+        self.foreground = None;
+        self.app_flip.cancel();
+        self.presented_epoch = None;
+        self.focus_foreground();
+    }
+
+    pub fn sync_launcher_focus(&mut self) {
+        self.focus_foreground();
+    }
+
+    pub fn focus_foreground(&mut self) {
+        if self.host_focus_gate == Some(false) || self.error.is_some() {
+            self.clear_keyboard_focus();
             return;
         }
-        let toplevels = self.xdg_shell_state.toplevel_surfaces();
-        if let Some(toplevel) = self.shell.configured_toplevel(toplevels) {
-            let surface = toplevel.wl_surface().clone();
-            let focused = self.seat.keyboard().current_focus();
-            if focused.as_ref() == Some(&surface) {
-                return;
+        let target = self
+            .selected_app_snapshot()
+            .map(|(surface, _, _)| surface)
+            .or_else(|| {
+                if self.foreground.is_some() {
+                    return None;
+                }
+                self.shell
+                    .configured_toplevel(self.xdg_shell_state.toplevel_surfaces())
+                    .map(|top| top.wl_surface().clone())
+                    .filter(|surface| self.valid_surface(surface))
+            });
+        let Some(surface) = target else {
+            self.clear_keyboard_focus();
+            return;
+        };
+        if self.seat.keyboard().current_focus().as_ref() == Some(&surface) {
+            return;
+        }
+        self.clear_keyboard_focus();
+        let serial = SERIAL_COUNTER.next_serial();
+        let is_app = self.foreground.is_some();
+        self.seat.keyboard().set_focus(self, Some(surface), serial);
+        if is_app {
+            if let Some((_, label, _)) = &self.foreground {
+                println!("CONTROL_APP_FOCUS label={label}");
+                self.shared
+                    .record(format!("CONTROL_APP_FOCUS label={label}"));
             }
-            let clear_serial = SERIAL_COUNTER.next_serial();
-            self.seat.keyboard().set_focus(self, None, clear_serial);
-            let serial = SERIAL_COUNTER.next_serial();
-            self.seat.keyboard().set_focus(self, Some(surface), serial);
+        } else {
             self.launcher_focus_serial = Some(serial);
             self.shared.record("launcher_focus");
             self.events.push("launcher_focus".into());
         }
+    }
+
+    pub fn keyboard_focus_is_foreground(&self) -> bool {
+        if self.error.is_some() || self.host_focus_gate == Some(false) {
+            return false;
+        }
+        let focus = self.seat.keyboard().current_focus();
+        focus
+            .as_ref()
+            .is_some_and(|surface| self.mapped_surfaces().first() == Some(surface))
     }
 
     pub fn clear_keyboard_focus(&mut self) {
@@ -413,6 +637,7 @@ impl AlboxState {
     /// Show the full-screen error screen (no client needed). The reason is
     /// escaped and capped; keyboard focus is dropped while it is up.
     pub fn show_error(&mut self, reason: &str) {
+        self.invalidate_app_frame();
         self.error = Some(crate::error_screen::escape_reason(reason));
         self.clear_keyboard_focus();
         self.shared.record("error_shown");
@@ -421,7 +646,7 @@ impl AlboxState {
     pub fn clear_error(&mut self) {
         if self.error.take().is_some() {
             self.shared.record("error_cleared");
-            self.sync_launcher_focus();
+            self.focus_foreground();
         }
     }
 
@@ -443,21 +668,9 @@ impl AlboxState {
             .shell
             .launcher_surfaces()
             .into_iter()
-            .filter(|surface| self.mapped.contains(surface));
-        let apps = self
-            .xdg_shell_state
-            .toplevel_surfaces()
-            .iter()
-            .map(|toplevel| toplevel.wl_surface().clone())
-            .filter(|surface| {
-                self.mapped.contains(surface)
-                    && !self.shell.is_launcher_surface(surface)
-                    && surface
-                        .client()
-                        .is_some_and(|client| self.client_labels.contains_key(&client.id()))
-            })
-            .collect::<Vec<_>>();
-        apps.into_iter().chain(launcher).collect()
+            .filter(|surface| self.valid_surface(surface));
+        let app = self.selected_app_snapshot().map(|(surface, _, _)| surface);
+        app.into_iter().chain(launcher).collect()
     }
 
     pub fn tick(&mut self) -> usize {

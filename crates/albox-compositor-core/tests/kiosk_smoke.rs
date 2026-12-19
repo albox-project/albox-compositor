@@ -329,6 +329,7 @@ impl SurfaceClient {
     }
 
     fn init_surfaces(&mut self, harness: &mut Harness, title: &str) {
+        self.observed.lock().unwrap().ack_serial = None;
         let qh = self.queue.handle();
         let surface = self
             .data
@@ -813,24 +814,380 @@ fn kiosk_layers_labelled_apps_above_launcher_and_error_hides_all() {
     assert_eq!(harness.state.mapped.len(), 3, "all three surfaces mapped");
 
     let shown = harness.state.mapped_surfaces();
-    assert_eq!(shown.len(), 2, "unlabelled toplevel is not drawn");
-    assert!(
-        !harness.state.shell.is_launcher_surface(&shown[0]),
-        "labelled app is topmost"
+    assert_eq!(
+        shown.len(),
+        1,
+        "inactive apps and unlabelled windows are hidden"
     );
-    assert!(
-        harness.state.shell.is_launcher_surface(&shown[1]),
-        "launcher is the bottom layer"
-    );
-
+    assert!(harness.state.shell.is_launcher_surface(&shown[0]));
+    harness.state.activate_app("app-1").unwrap();
+    let shown = harness.state.mapped_surfaces();
+    assert_eq!(shown.len(), 2);
+    assert!(!harness.state.shell.is_launcher_surface(&shown[0]));
+    assert!(harness.state.shell.is_launcher_surface(&shown[1]));
     harness.state.show_error("boom");
-    assert!(
-        harness.state.mapped_surfaces().is_empty(),
-        "error screen hides every client surface"
-    );
+    assert!(harness.state.mapped_surfaces().is_empty());
     harness.state.clear_error();
     assert_eq!(harness.state.mapped_surfaces().len(), 2);
+    harness.state.select_launcher();
+    assert_eq!(harness.state.mapped_surfaces().len(), 1);
     println!("KIOSK_APP_LAYERING PASS");
+}
+
+#[test]
+fn control_activate_exact_mapped_app() {
+    let mut h = Harness::new("albox-exact-app");
+    h.trust_next(true);
+    let mut launcher = SurfaceClient::connect(&mut h);
+    launcher.init_surfaces(&mut h, "launcher");
+    h.label_next("exact");
+    let mut app = SurfaceClient::connect(&mut h);
+    app.init_surfaces(&mut h, "app title is not an identity");
+    for _ in 0..20 {
+        launcher.dispatch(&mut h);
+        app.dispatch(&mut h);
+    }
+    assert_eq!(
+        h.state.activate_app("app title is not an identity"),
+        Err("app_unavailable")
+    );
+    assert!(h.state.activate_app("exact").is_ok());
+    let (surface, _, epoch) = h.state.selected_app_snapshot().unwrap();
+    assert_eq!(h.state.mapped_surfaces().first(), Some(&surface));
+    assert!(h.state.keyboard_focus_is_foreground());
+    assert!(!h
+        .state
+        .shared
+        .events()
+        .iter()
+        .any(|e| e.starts_with("CONTROL_APP_PRESENTED")));
+    h.state.queue_app_flip(1, true, false);
+    h.state.complete_app_flip(1, true);
+    assert!(
+        !h.state
+            .shared
+            .events()
+            .iter()
+            .any(|e| e.starts_with("CONTROL_APP_PRESENTED")),
+        "failed queue must not present"
+    );
+    h.state.queue_app_flip(2, true, true);
+    h.state.complete_app_flip(3, true);
+    assert!(
+        !h.state
+            .shared
+            .events()
+            .iter()
+            .any(|e| e.starts_with("CONTROL_APP_PRESENTED")),
+        "stale flip must not present"
+    );
+    h.state.queue_app_flip(4, true, true);
+    h.state.complete_app_flip(4, false);
+    assert!(
+        !h.state
+            .shared
+            .events()
+            .iter()
+            .any(|e| e.starts_with("CONTROL_APP_PRESENTED")),
+        "failed submit must not present"
+    );
+    h.state.queue_app_flip(5, false, true);
+    h.state.complete_app_flip(5, true);
+    assert!(
+        !h.state
+            .shared
+            .events()
+            .iter()
+            .any(|e| e.starts_with("CONTROL_APP_PRESENTED")),
+        "launcher-only frame must not present"
+    );
+    h.state.queue_app_flip(6, true, true);
+    h.state.show_error("interruption");
+    h.state.clear_error();
+    h.state.complete_app_flip(6, true);
+    assert!(
+        !h.state
+            .shared
+            .events()
+            .iter()
+            .any(|e| e.starts_with("CONTROL_APP_PRESENTED")),
+        "error/clear must cancel pending flip"
+    );
+    h.state.queue_app_flip(7, true, true);
+    h.state.set_host_focus_gate(Some(false));
+    h.state.set_host_focus_gate(Some(true));
+    h.state.complete_app_flip(7, true);
+    assert!(
+        !h.state
+            .shared
+            .events()
+            .iter()
+            .any(|e| e.starts_with("CONTROL_APP_PRESENTED")),
+        "gate resume must cancel pending flip"
+    );
+    h.state.queue_app_flip(71, true, true);
+    h.state.select_launcher();
+    h.state.complete_app_flip(71, true);
+    assert!(
+        !h.state
+            .shared
+            .events()
+            .iter()
+            .any(|e| e.starts_with("CONTROL_APP_PRESENTED")),
+        "Home/focus switch must cancel pending flip"
+    );
+    h.state.activate_app("exact").unwrap();
+    h.state.queue_app_flip(8, true, true);
+    h.state.complete_app_flip(8, true);
+    h.state.complete_app_flip(8, true);
+    assert_eq!(
+        h.state
+            .shared
+            .events()
+            .iter()
+            .filter(|e| *e == "CONTROL_APP_PRESENTED label=exact")
+            .count(),
+        1
+    );
+    h.state.queue_app_flip(9, true, true);
+    h.state.complete_app_flip(9, true);
+    assert_eq!(
+        h.state
+            .shared
+            .events()
+            .iter()
+            .filter(|e| *e == "CONTROL_APP_PRESENTED label=exact")
+            .count(),
+        1
+    );
+    h.state.show_error("after-first-frame");
+    h.state.clear_error();
+    h.state.queue_app_flip(10, true, true);
+    h.state.complete_app_flip(10, true);
+    h.state.set_host_focus_gate(Some(false));
+    h.state.set_host_focus_gate(Some(true));
+    h.state.queue_app_flip(11, true, true);
+    h.state.complete_app_flip(11, true);
+    assert_eq!(
+        h.state
+            .shared
+            .events()
+            .iter()
+            .filter(|e| *e == "CONTROL_APP_PRESENTED label=exact")
+            .count(),
+        1,
+        "interruption after first presentation must not repeat marker"
+    );
+    assert_eq!(surface, h.state.selected_app_snapshot().unwrap().0);
+    assert_ne!(epoch, h.state.selected_app_snapshot().unwrap().2);
+}
+
+#[test]
+fn control_activate_rejects_two_live_toplevels_for_one_app() {
+    let mut h = Harness::new("albox-multi-toplevel");
+    h.trust_next(true);
+    let mut launcher = SurfaceClient::connect(&mut h);
+    launcher.init_surfaces(&mut h, "launcher");
+    h.label_next("one");
+    let mut app = SurfaceClient::connect(&mut h);
+    app.init_surfaces(&mut h, "first");
+    for _ in 0..12 {
+        app.dispatch(&mut h);
+        launcher.dispatch(&mut h);
+    }
+    assert!(h.state.activate_app("one").is_ok());
+    h.state.select_launcher();
+    let focus_count = h
+        .state
+        .shared
+        .events()
+        .iter()
+        .filter(|e| *e == "CONTROL_APP_FOCUS label=one")
+        .count();
+    app.init_surfaces(&mut h, "second");
+    for _ in 0..15 {
+        app.dispatch(&mut h);
+        launcher.dispatch(&mut h);
+    }
+    let live = h
+        .state
+        .xdg_shell_state
+        .toplevel_surfaces()
+        .iter()
+        .filter(|top| top.alive() && !h.state.shell.is_launcher_surface(top.wl_surface()))
+        .count();
+    assert_eq!(live, 2, "one app connection owns two live xdg toplevels");
+    assert_eq!(h.state.activate_app("one"), Err("app_unavailable"));
+    assert!(h.state.keyboard_focus_is_launcher());
+    assert_eq!(h.state.mapped_surfaces().len(), 1);
+    assert_eq!(
+        h.state
+            .shared
+            .events()
+            .iter()
+            .filter(|e| *e == "CONTROL_APP_FOCUS label=one")
+            .count(),
+        focus_count
+    );
+    assert!(!h
+        .state
+        .shared
+        .events()
+        .iter()
+        .any(|e| e.starts_with("CONTROL_APP_PRESENTED")));
+}
+
+#[test]
+fn kiosk_two_apps_home_exit_foreground_and_keys() {
+    let mut h = Harness::new("albox-app-routing");
+    h.trust_next(true);
+    let mut launcher = SurfaceClient::connect(&mut h);
+    launcher.init_surfaces(&mut h, "launcher");
+    h.label_next("one");
+    let mut one = SurfaceClient::connect(&mut h);
+    one.init_surfaces(&mut h, "one");
+    h.label_next("two");
+    let mut two = SurfaceClient::connect(&mut h);
+    two.init_surfaces(&mut h, "two");
+    for _ in 0..25 {
+        launcher.dispatch(&mut h);
+        one.dispatch(&mut h);
+        two.dispatch(&mut h);
+    }
+    assert!(h.state.keyboard_focus_is_launcher());
+    assert_eq!(h.state.activate_app("unknown"), Err("app_unavailable"));
+    assert_eq!(h.state.mapped_surfaces().len(), 1);
+    assert!(h.state.activate_app("one").is_ok());
+    assert_eq!(h.state.mapped_surfaces().len(), 2);
+    assert!(h.state.keyboard_focus_is_foreground());
+    assert!(!h.state.keyboard_focus_is_launcher());
+    let focus_count = h
+        .state
+        .shared
+        .events()
+        .iter()
+        .filter(|event| *event == "CONTROL_APP_FOCUS label=one")
+        .count();
+    h.state.activate_app("one").unwrap();
+    assert_eq!(
+        h.state
+            .shared
+            .events()
+            .iter()
+            .filter(|event| *event == "CONTROL_APP_FOCUS label=one")
+            .count(),
+        focus_count
+    );
+    press_release(&mut h.state, &[], EVDEV_RIGHT);
+    press_release(&mut h.state, &[], EVDEV_ENTER);
+    press_release(&mut h.state, &[], 50);
+    for _ in 0..15 {
+        launcher.dispatch(&mut h);
+        one.dispatch(&mut h);
+        two.dispatch(&mut h);
+    }
+    assert!(one
+        .observed
+        .lock()
+        .unwrap()
+        .keys
+        .iter()
+        .any(|(key, pressed, _)| *key == one.key(EVDEV_RIGHT) && *pressed == 1));
+    assert!(one
+        .observed
+        .lock()
+        .unwrap()
+        .keys
+        .iter()
+        .any(|(key, pressed, _)| *key == one.key(EVDEV_ENTER) && *pressed == 1));
+    assert!(two.observed.lock().unwrap().keys.is_empty());
+    let before = one.observed.lock().unwrap().keys.len();
+    press_release(&mut h.state, &[], EVDEV_HOME);
+    assert!(h.state.keyboard_focus_is_launcher());
+    assert_eq!(h.state.mapped_surfaces().len(), 1);
+    press_release(&mut h.state, &[], 50);
+    for _ in 0..12 {
+        launcher.dispatch(&mut h);
+        one.dispatch(&mut h);
+    }
+    assert_eq!(one.observed.lock().unwrap().keys.len(), before);
+    assert!(launcher
+        .observed
+        .lock()
+        .unwrap()
+        .keys
+        .iter()
+        .any(|(key, pressed, _)| *key == launcher.key(50) && *pressed == 1));
+    h.state.activate_app("two").unwrap();
+    two.unmap();
+    for _ in 0..12 {
+        two.dispatch(&mut h);
+        launcher.dispatch(&mut h);
+    }
+    assert!(h.state.keyboard_focus_is_launcher());
+    assert_eq!(h.state.mapped_surfaces().len(), 1);
+}
+
+#[test]
+fn kiosk_unmapped_launcher_no_fallback_keys() {
+    let mut h = Harness::new("albox-unmapped-launcher");
+    h.trust_next(true);
+    let mut launcher = SurfaceClient::connect(&mut h);
+    launcher.init_surfaces(&mut h, "launcher");
+    for _ in 0..20 {
+        launcher.dispatch(&mut h);
+    }
+    launcher.unmap();
+    for _ in 0..12 {
+        launcher.dispatch(&mut h);
+    }
+    assert!(!h.state.keyboard_focus_is_foreground());
+    assert!(h.state.mapped_surfaces().is_empty());
+    assert!(!dispatch_evdev_key(
+        &mut h.state,
+        EVDEV_ENTER,
+        KeyState::Pressed,
+        1
+    ));
+    assert!(!dispatch_evdev_key(&mut h.state, 50, KeyState::Pressed, 2));
+    assert!(dispatch_evdev_key(
+        &mut h.state,
+        EVDEV_HOME,
+        KeyState::Pressed,
+        3
+    ));
+    assert!(!h.state.keyboard_focus_is_foreground());
+}
+
+#[test]
+fn kiosk_recovery_chord_and_error_intercept_app() {
+    let (mut h, mut launcher, _flag, _dir) =
+        recovery_harness("albox-app-recovery", "ctrl+alt+shift+esc");
+    h.label_next("one");
+    let mut app = SurfaceClient::connect(&mut h);
+    app.init_surfaces(&mut h, "app");
+    for _ in 0..20 {
+        app.dispatch(&mut h);
+        launcher.dispatch(&mut h);
+    }
+    h.state.activate_app("one").unwrap();
+    h.state.show_error("error");
+    assert!(!h.state.keyboard_focus_is_foreground());
+    assert!(h.state.mapped_surfaces().is_empty());
+    assert!(!dispatch_evdev_key(
+        &mut h.state,
+        EVDEV_ENTER,
+        KeyState::Pressed,
+        1
+    ));
+    h.state.clear_error();
+    assert!(h.state.keyboard_focus_is_foreground());
+    press_release(&mut h.state, &[CTRL, ALT, SHIFT], EVDEV_BACK);
+    for _ in 0..10 {
+        app.dispatch(&mut h);
+    }
+    assert!(h.state.stop_requested);
+    assert!(app.observed.lock().unwrap().keys.is_empty());
 }
 
 const CTRL: u32 = 29;

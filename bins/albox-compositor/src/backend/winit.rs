@@ -189,14 +189,21 @@ pub fn run(config: Config) {
         if !headless && (render_pending || idle) {
             let size = backend.window_size();
             let damage = Rectangle::from_size(size);
-            if render_and_submit(
+            let app_snapshot = state.selected_app_snapshot();
+            let (submitted, app_rendered) = render_and_submit(
                 &mut backend,
                 &surfaces,
                 &state,
                 &mut error_layer,
                 size,
                 damage,
-            ) {
+            );
+            if submitted {
+                if app_rendered {
+                    if let Some((surface, _, epoch)) = app_snapshot {
+                        state.app_presented(&surface, epoch);
+                    }
+                }
                 last_frame = now;
                 render_pending = false;
                 if let Some(pixel) = eligible_launcher_pixel(&state, &surfaces) {
@@ -245,24 +252,34 @@ fn render_and_submit(
     error_layer: &mut ErrorLayer,
     size: Size<i32, Physical>,
     damage: Rectangle<i32, Physical>,
-) -> bool {
-    let finished = {
+) -> (bool, bool) {
+    let (finished, app_rendered) = {
         let Ok((renderer, mut framebuffer)) = backend.bind() else {
-            return false;
+            return (false, false);
         };
         use smithay::backend::renderer::{Color32F, Frame, Renderer};
+        let mut app_rendered = false;
+        let selected = state.selected_app_snapshot();
         let elements: Vec<ShellElement> =
             match error_layer.elements(renderer, state, (size.w, size.h)) {
                 Some(error) => error,
                 None => surfaces
                     .iter()
                     .flat_map(|surface| {
-                        render_elements_from_surface_tree::<
+                        let rendered = render_elements_from_surface_tree::<
                             _,
                             WaylandSurfaceRenderElement<GlesRenderer>,
                         >(
                             renderer, surface, (0, 0), 1.0, 1.0, Kind::Unspecified
-                        )
+                        );
+                        if !rendered.is_empty()
+                            && selected
+                                .as_ref()
+                                .is_some_and(|(selected, _, _)| selected == surface)
+                        {
+                            app_rendered = true;
+                        }
+                        rendered
                     })
                     .map(ShellElement::from)
                     .collect(),
@@ -272,13 +289,16 @@ fn render_and_submit(
             size,
             smithay::utils::Transform::Flipped180,
         ) else {
-            return false;
+            return (false, false);
         };
         let _ = frame.clear(Color32F::new(0.06, 0.0, 0.12, 1.0), &[damage]);
         let _ = draw_render_elements(&mut frame, 1.0, &elements, &[damage]);
-        frame.finish().is_ok()
+        (frame.finish().is_ok(), app_rendered)
     };
-    finished && backend.submit(Some(&[damage])).is_ok()
+    (
+        finished && backend.submit(Some(&[damage])).is_ok(),
+        app_rendered,
+    )
 }
 
 fn eligible_launcher_pixel(state: &AlboxState, surfaces: &[WlSurface]) -> Option<[u8; 4]> {

@@ -171,6 +171,12 @@ impl Control {
                     "launcher_exists",
                     "a launcher is already minted",
                 ),
+                Ok((label, _)) if state.label_in_use(&label) => session.conn.reply_error(
+                    msg.id,
+                    &msg.op,
+                    "duplicate_label",
+                    "label is already minted",
+                ),
                 Ok((label, kind)) => {
                     let (ours, theirs) = match UnixStream::pair() {
                         Ok(pair) => pair,
@@ -230,6 +236,17 @@ impl Control {
                     Ok(())
                 }
             },
+            "activate_app" => match msg.payload.get("label").and_then(Value::as_str) {
+                Some(label) if parse_mint(&json!({"label": label, "kind": "app"})).is_ok() => {
+                    match state.activate_app(label) {
+                        Ok(()) => session.conn.reply(msg.id, &msg.op, json!({}), None),
+                        Err(reason) => session.conn.reply_error(msg.id, &msg.op, reason, reason),
+                    }
+                }
+                _ => session
+                    .conn
+                    .reply_error(msg.id, &msg.op, "bad_request", "invalid label"),
+            },
             "show_error" => match msg.payload.get("reason").and_then(Value::as_str) {
                 Some(reason) => {
                     state.show_error(reason);
@@ -260,9 +277,8 @@ impl Control {
             for (id, sock) in &session.minted {
                 kill(dh, id, sock);
             }
-            if session.launcher.is_some() {
-                state.clear_launcher();
-            }
+            state.clear_launcher();
+            state.drain_disconnects();
         }
     }
 }
@@ -426,6 +442,51 @@ mod tests {
             .unwrap();
         let mut buf = [0u8; 1];
         matches!(stream.read(&mut buf), Ok(0))
+    }
+
+    #[test]
+    fn control_activate_rejects_unknown_unmapped_duplicate_and_multiple_toplevels() {
+        let mut rig = rig(my_uid());
+        let results = rig.run(|path| {
+            let mut c = connect(&path);
+            epoch_of(&mut c);
+            let _launcher = mint(&mut c, "launcher", "launcher").unwrap();
+            let _app = mint(&mut c, "app", "app").unwrap();
+            let duplicate = mint(&mut c, "app", "app").unwrap_err();
+            let cross_kind = mint(&mut c, "launcher", "app").unwrap_err();
+            let request = |c: &mut Client, label| {
+                c.request("activate_app", json!({"label": label}))
+                    .unwrap()
+                    .message
+                    .payload["code"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            (
+                duplicate,
+                cross_kind,
+                request(&mut c, "unknown"),
+                request(&mut c, "app"),
+                request(&mut c, "launcher"),
+            )
+        });
+        assert_eq!(
+            results,
+            (
+                "duplicate_label".into(),
+                "duplicate_label".into(),
+                "app_unavailable".into(),
+                "app_unavailable".into(),
+                "app_unavailable".into()
+            )
+        );
+        assert!(rig
+            .state
+            .shared
+            .events()
+            .iter()
+            .all(|event| !event.starts_with("CONTROL_APP_")));
     }
 
     #[test]

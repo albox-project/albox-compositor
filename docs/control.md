@@ -12,17 +12,27 @@ Implemented in `bins/albox-compositor/src/control.rs`; backend wiring is a later
   `kind` is `launcher` or `app`. The reply carries exactly one fd: one end of a
   socketpair whose other end is a labelled Wayland client. Only `launcher` gets kiosk
   focus, and only one launcher may exist; a second gets error `launcher_exists`.
-  Bad input gets `bad_request`, an unknown op `unknown_op`.
+  Duplicate live labels (including across kinds) get `duplicate_label`. Bad input gets
+  `bad_request`, an unknown op `unknown_op`.
+- Request `activate_app{label}` accepts only the exact label of one live minted app
+  with one configured, buffer-mapped xdg toplevel. An unavailable, unmapped,
+  launcher or ambiguous label gets `app_unavailable` without changing focus.
+  Home returns to the launcher; physical M (evdev 50) goes only to a focused
+  launcher. D-pad, Enter and Back go to the focused foreground window.
+  `CONTROL_APP_FOCUS label=<id>` denotes a real seat transition;
+  `CONTROL_APP_PRESENTED label=<id>` denotes the first successful submitted
+  frame containing that activation, not a mint or a frame callback.
 - When the control connection closes, every minted client is disconnected, the
   launcher slot is freed, and the compositor waits for control again.
 - `show_error{reason}` shows a full-screen plain error drawn by the compositor itself (no
   client needed; embedded 5x7 bitmap font). The reason is escaped to printable ASCII
   (`\xNN` for other bytes, backslash doubled) and capped at 200 bytes. While it is up no
   client surface is drawn or given frame callbacks and keyboard focus is dropped.
-  `clear_error` removes it and restores launcher focus. The error survives a control
+  `clear_error` removes it and restores the mapped foreground focus. The error survives a control
   disconnect; the dispatcher clears it. A non-string reason gets `bad_request`.
-- In kiosk mode the launcher is the bottom layer; windows of labelled app clients are drawn
-  above it. Without labels (PoC mode) nothing changes.
+- In kiosk mode only the selected mapped app is drawn above the mapped trusted
+  launcher; Home hides the app and restores launcher-only display. Without labels
+  (PoC mode) nothing changes.
 
 Host tests print `CONTROL_READY_EPOCH PASS`, `MANAGED_LABEL_DENY PASS` and
 `CONTROL_DISCONNECT_RESETS PASS`, `ERROR_SCREEN_NO_CLIENT PASS` and

@@ -96,6 +96,9 @@ impl CompositorHandler for AlboxState {
                 self.revoke_surface(surface);
             }
         }
+        if mapped && !was_mapped {
+            self.focus_foreground();
+        }
         let pixel = crate::state::sample_surface_pixel(surface);
         self.sample_pixel = pixel;
         self.record_launcher_sample(surface, pixel);
