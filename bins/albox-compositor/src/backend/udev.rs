@@ -139,6 +139,20 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
     libinput_context
         .udev_assign_seat(&seat_name)
         .map_err(|_| "libinput udev seat assignment failed".to_string())?;
+    use libinput::event::EventTrait;
+    // Seat assignment queues device events without waking the libinput fd.
+    // Drain only the queue; calloop will dispatch new input as usual.
+    for event in &mut libinput_context {
+        match event {
+            libinput::Event::Device(libinput::event::DeviceEvent::Added(event)) => {
+                on_device_added(&mut state, event.device());
+            }
+            libinput::Event::Device(libinput::event::DeviceEvent::Removed(event)) => {
+                on_device_removed(&mut state, event.device());
+            }
+            _ => {}
+        }
+    }
     let input_backend = LibinputInputBackend::new(libinput_context);
     event_loop
         .handle()
@@ -171,34 +185,8 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
                     state.albox.shared.record(format!("remote_key:{code}"));
                 }
             }
-            InputEvent::DeviceAdded { device } => {
-                use smithay::reexports::input::DeviceCapability;
-                let keyboard = device.has_capability(DeviceCapability::Keyboard);
-                println!(
-                    "BOARD_INPUT_DEVICE_ADDED name={:?} sysname={} keyboard={keyboard}",
-                    device.name(),
-                    device.sysname()
-                );
-                if keyboard {
-                    state.input_devices += 1;
-                }
-                state
-                    .albox
-                    .shared
-                    .record(format!("input_added:{}", device.name()));
-            }
-            InputEvent::DeviceRemoved { device } => {
-                use smithay::reexports::input::DeviceCapability;
-                println!("BOARD_INPUT_DEVICE_REMOVED name={:?}", device.name());
-                if device.has_capability(DeviceCapability::Keyboard) {
-                    state.input_devices = state.input_devices.saturating_sub(1);
-                }
-                state.albox.clear_keyboard_focus();
-                state
-                    .albox
-                    .shared
-                    .record(format!("input_removed:{}", device.name()));
-            }
+            InputEvent::DeviceAdded { device } => on_device_added(state, device),
+            InputEvent::DeviceRemoved { device } => on_device_removed(state, device),
             _ => {}
         })
         .map_err(|e| format!("libinput source: {e}"))?;
@@ -292,6 +280,36 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
     }
     println!("BOARD_SHUTDOWN signal");
     Ok(())
+}
+
+fn on_device_added(state: &mut BoardState, device: libinput::Device) {
+    use libinput::DeviceCapability;
+    let keyboard = device.has_capability(DeviceCapability::Keyboard);
+    println!(
+        "BOARD_INPUT_DEVICE_ADDED name={:?} sysname={} keyboard={keyboard}",
+        device.name(),
+        device.sysname()
+    );
+    if keyboard {
+        state.input_devices += 1;
+    }
+    state
+        .albox
+        .shared
+        .record(format!("input_added:{}", device.name()));
+}
+
+fn on_device_removed(state: &mut BoardState, device: libinput::Device) {
+    use libinput::DeviceCapability;
+    println!("BOARD_INPUT_DEVICE_REMOVED name={:?}", device.name());
+    if device.has_capability(DeviceCapability::Keyboard) {
+        state.input_devices = state.input_devices.saturating_sub(1);
+    }
+    state.albox.clear_keyboard_focus();
+    state
+        .albox
+        .shared
+        .record(format!("input_removed:{}", device.name()));
 }
 
 fn register_drm_notifier(
