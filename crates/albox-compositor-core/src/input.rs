@@ -1,5 +1,5 @@
 use smithay::backend::input::KeyState;
-use smithay::input::keyboard::{keysyms, FilterResult, XkbConfig};
+use smithay::input::keyboard::{keysyms, xkb, FilterResult, XkbConfig};
 use smithay::input::{Seat, SeatState};
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::utils::SERIAL_COUNTER;
@@ -22,6 +22,52 @@ impl AlboxSeat {
 
     pub fn keyboard(&self) -> smithay::input::keyboard::KeyboardHandle<AlboxState> {
         self.seat.get_keyboard().expect("albox keyboard")
+    }
+}
+
+fn patch_menu_key_in_keymap(keymap: &str, key_name: &str) -> Result<String, String> {
+    let symbols_start = keymap
+        .find("xkb_symbols")
+        .ok_or_else(|| "missing xkb_symbols section".to_string())?;
+    let section_end = keymap[symbols_start..]
+        .find("\n};")
+        .map(|offset| symbols_start + offset)
+        .ok_or_else(|| "missing closing brace for xkb_symbols section".to_string())?;
+    let patch = format!("\n\treplace key <{key_name}> {{ [ Menu ] }};");
+    let mut patched = String::with_capacity(keymap.len() + patch.len());
+    patched.push_str(&keymap[..section_end]);
+    patched.push_str(&patch);
+    patched.push_str(&keymap[section_end..]);
+    Ok(patched)
+}
+
+/// Replaces the XKB mapping for evdev KEY_MENU (139) with keysym Menu (0xff67)
+/// so clients receive Menu while wl_keyboard.key continues emitting raw 139.
+pub fn install_menu_keymap(state: &mut AlboxState) {
+    let result = (|| -> Result<(), String> {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let base = xkb::Keymap::new_from_names(
+            &context,
+            "",
+            "",
+            "",
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .ok_or_else(|| "failed to compile base XKB keymap".to_string())?;
+        let key_name = base
+            .key_get_name((EVDEV_MENU + 8).into())
+            .ok_or_else(|| format!("missing key name for xkb keycode {}", EVDEV_MENU + 8))?;
+        let keymap_str = base.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        let patched = patch_menu_key_in_keymap(&keymap_str, key_name)?;
+        let keyboard = state.seat.keyboard();
+        keyboard
+            .set_keymap_from_string(state, patched)
+            .map_err(|err| format!("set_keymap_from_string failed: {err:?}"))
+    })();
+    if let Err(reason) = result {
+        eprintln!("MENU_KEYMAP_OVERRIDE_FAILED reason={reason}");
     }
 }
 

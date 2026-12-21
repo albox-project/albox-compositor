@@ -32,6 +32,7 @@ struct Observed {
     enter: usize,
     leave: usize,
     keys: Vec<(u32, u32, u32)>,
+    keymap: Option<String>,
 }
 
 #[derive(Default)]
@@ -149,7 +150,25 @@ impl Dispatch<WlKeyboard, ()> for ClientData {
                 };
                 observed.keys.push((key, pressed, time));
             }
-            Event::Keymap { .. } | Event::Modifiers { .. } | Event::RepeatInfo { .. } => {}
+            Event::Keymap { format, fd, size } => {
+                if format
+                    == wayland_client::WEnum::Value(
+                        wayland_client::protocol::wl_keyboard::KeymapFormat::XkbV1,
+                    )
+                {
+                    use std::os::unix::fs::FileExt;
+                    let file = std::fs::File::from(fd);
+                    let mut bytes = vec![0u8; size as usize];
+                    file.read_exact_at(&mut bytes, 0)
+                        .expect("read wl_keyboard keymap");
+                    while bytes.last() == Some(&0) {
+                        bytes.pop();
+                    }
+                    let keymap_str = String::from_utf8(bytes).expect("utf-8 wl_keyboard keymap");
+                    observed.keymap = Some(keymap_str);
+                }
+            }
+            Event::Modifiers { .. } | Event::RepeatInfo { .. } => {}
             _ => {}
         }
     }
@@ -559,8 +578,8 @@ fn kiosk_keyboard_focus_trust_and_restart() {
         "launcher configure/frame"
     );
     assert!(
-        launcher.wait_for(&mut harness, |o| o.enter > 0),
-        "launcher keyboard enter"
+        launcher.wait_for(&mut harness, |o| o.enter > 0 && o.keymap.is_some()),
+        "launcher keyboard enter and keymap"
     );
 
     let codes = [
@@ -612,6 +631,61 @@ fn kiosk_keyboard_focus_trust_and_restart() {
         "HOME must not reach client"
     );
     assert!(observed.keys.iter().all(|(_, _, time)| *time >= 100));
+    {
+        use smithay::input::keyboard::{keysyms, xkb};
+        let keymap_str = observed
+            .keymap
+            .as_deref()
+            .expect("captured wl_keyboard.keymap");
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let patched = xkb::Keymap::new_from_string(
+            &ctx,
+            keymap_str.to_owned(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("compile advertised wl_keyboard keymap");
+        let patched_state = xkb::State::new(&patched);
+        let menu_sym = patched_state.key_get_one_sym((EVDEV_MENU + 8).into());
+        assert_eq!(
+            menu_sym,
+            xkb::Keysym::from(keysyms::KEY_Menu),
+            "EVDEV_MENU (139) must resolve to Menu (0xff67), got {menu_sym:?}"
+        );
+        assert_ne!(
+            menu_sym,
+            xkb::Keysym::from(keysyms::KEY_XF86MenuKB),
+            "EVDEV_MENU (139) must not resolve to XF86MenuKB (0x1008ff65)"
+        );
+
+        let base = xkb::Keymap::new_from_names(
+            &ctx,
+            "",
+            "",
+            "",
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("compile unpatched base keymap");
+        let base_state = xkb::State::new(&base);
+        for code in [
+            EVDEV_UP,
+            EVDEV_DOWN,
+            EVDEV_LEFT,
+            EVDEV_RIGHT,
+            EVDEV_ENTER,
+            EVDEV_BACK,
+            albox_compositor_core::input::EVDEV_M,
+            127,
+        ] {
+            assert_eq!(
+                patched_state.key_get_one_sym((code + 8).into()),
+                base_state.key_get_one_sym((code + 8).into()),
+                "keysym mismatch for unaffected evdev keycode {code}"
+            );
+        }
+    }
     drop(observed);
 
     harness.trust_next(false);

@@ -239,7 +239,7 @@ impl AlboxState {
         output.set_preferred(mode);
         let _global = output.create_global::<Self>(dh);
 
-        Self {
+        let mut state = Self {
             compositor_state,
             xdg_shell_state: XdgShellState::new::<Self>(dh),
             shm_state,
@@ -274,7 +274,9 @@ impl AlboxState {
             supported_dmabuf_formats: smithay::backend::allocator::format::FormatSet::default(),
             #[cfg(feature = "drm")]
             feedback_device: None,
-        }
+        };
+        crate::input::install_menu_keymap(&mut state);
+        state
     }
 
     #[cfg(feature = "drm")]
