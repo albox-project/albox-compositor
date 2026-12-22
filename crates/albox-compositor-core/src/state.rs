@@ -12,8 +12,37 @@ use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shm::ShmState;
 
+use albox_ipc::debuglog::debug_line;
+
 use crate::input::AlboxSeat;
 use crate::shell::{CompositorShell, LauncherIdentity};
+
+/// Debug sink name: lines go to `<DEBUG_DIR>/compositor.log`.
+pub const DEBUG_LOG_NAME: &str = "compositor";
+
+/// Keep a debug field value a single token (no spaces, no `=`).
+fn debug_token(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Append the ` from= to= label= why=` fields of a focus line.
+fn format_focus(out: &mut String, from: &str, to: &str, label: &str, why: &str) {
+    use std::fmt::Write;
+    let _ = write!(
+        out,
+        " from={from} to={to} label={} why={why}",
+        debug_token(label)
+    );
+}
 
 /// Pending presentation is valid only for the matching submitted flip.
 pub struct AppFlipTracker<T> {
@@ -42,8 +71,56 @@ impl<T> AppFlipTracker<T> {
 }
 
 #[cfg(test)]
-mod flip_tests {
-    use super::AppFlipTracker;
+pub(crate) mod flip_tests {
+    use super::{format_focus, AppFlipTracker};
+
+    /// True when `line` matches `^[A-Z0-9_]+( [a-z_]+=[^ ]+)* t_ms=[0-9]+$`.
+    pub(crate) fn line_grammar_ok(line: &str) -> bool {
+        let mut parts = line.split(' ');
+        let Some(tag) = parts.next() else {
+            return false;
+        };
+        if tag.is_empty()
+            || !tag
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            return false;
+        }
+        let rest: Vec<&str> = parts.collect();
+        let Some((last, fields)) = rest.split_last() else {
+            return false;
+        };
+        let t_ok = last
+            .strip_prefix("t_ms=")
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        t_ok && fields.iter().all(|f| {
+            f.split_once('=').is_some_and(|(k, v)| {
+                !k.is_empty()
+                    && k.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                    && !v.is_empty()
+            })
+        })
+    }
+
+    #[test]
+    fn format_focus_matches_grammar() {
+        let mut out = String::new();
+        format_focus(&mut out, "launcher", "app", "my app=1", "focus_foreground");
+        assert_eq!(
+            out,
+            " from=launcher to=app label=my_app_1 why=focus_foreground"
+        );
+        assert!(line_grammar_ok(&format!("COMPOSITOR_FOCUS{out} t_ms=12")));
+        assert!(!line_grammar_ok("COMPOSITOR_FOCUS a b t_ms=1"));
+    }
+
+    #[test]
+    fn focus_closure_not_called_when_log_absent() {
+        let mut called = false;
+        super::debug_line("albox-t914-absent", "COMPOSITOR_FOCUS", |_| called = true);
+        assert!(!called);
+    }
 
     #[test]
     fn drm_app_presented_only_after_successful_flip() {
@@ -560,7 +637,7 @@ impl AlboxState {
 
     pub fn focus_foreground(&mut self) {
         if self.host_focus_gate == Some(false) || self.error.is_some() {
-            self.clear_keyboard_focus();
+            self.clear_keyboard_focus_why("gate_or_error");
             return;
         }
         let target = self
@@ -576,16 +653,26 @@ impl AlboxState {
                     .filter(|surface| self.valid_surface(surface))
             });
         let Some(surface) = target else {
-            self.clear_keyboard_focus();
+            self.clear_keyboard_focus_why("no_target");
             return;
         };
         if self.seat.keyboard().current_focus().as_ref() == Some(&surface) {
             return;
         }
-        self.clear_keyboard_focus();
+        let from = self.focus_kind();
+        self.clear_keyboard_focus_silent();
         let serial = SERIAL_COUNTER.next_serial();
         let is_app = self.foreground.is_some();
         self.seat.keyboard().set_focus(self, Some(surface), serial);
+        let this = &*self;
+        debug_line(DEBUG_LOG_NAME, "COMPOSITOR_FOCUS", |out| {
+            let label = this
+                .foreground
+                .as_ref()
+                .map_or("-", |(_, label, _)| label.as_str());
+            let to = if is_app { "app" } else { "launcher" };
+            format_focus(out, from, to, label, "focus_foreground");
+        });
         if is_app {
             if let Some((_, label, _)) = &self.foreground {
                 println!("CONTROL_APP_FOCUS label={label}");
@@ -610,9 +697,36 @@ impl AlboxState {
     }
 
     pub fn clear_keyboard_focus(&mut self) {
+        self.clear_keyboard_focus_why("clear");
+    }
+
+    fn clear_keyboard_focus_silent(&mut self) {
         let serial = SERIAL_COUNTER.next_serial();
         self.seat.keyboard().set_focus(self, None, serial);
         self.launcher_focus_serial = None;
+    }
+
+    fn clear_keyboard_focus_why(&mut self, why: &'static str) {
+        let from = self.focus_kind();
+        self.clear_keyboard_focus_silent();
+        if from != "none" {
+            debug_line(DEBUG_LOG_NAME, "COMPOSITOR_FOCUS", |out| {
+                format_focus(out, from, "none", "-", why);
+            });
+        }
+    }
+
+    /// Coarse keyboard focus class for debug lines: none, launcher, app or other.
+    pub(crate) fn focus_kind(&self) -> &'static str {
+        let focus = self.seat.keyboard().current_focus();
+        match focus.as_ref() {
+            None => "none",
+            Some(surface) if surface.alive() && self.shell.is_launcher_surface(surface) => {
+                "launcher"
+            }
+            Some(_) if self.foreground.is_some() => "app",
+            Some(_) => "other",
+        }
     }
 
     pub fn surface_is_trusted_launcher(&self, surface: &WlSurface) -> bool {

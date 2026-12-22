@@ -4,7 +4,9 @@ use smithay::input::{Seat, SeatState};
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::utils::SERIAL_COUNTER;
 
-use crate::state::AlboxState;
+use albox_ipc::debuglog::debug_line;
+
+use crate::state::{AlboxState, DEBUG_LOG_NAME};
 
 pub struct AlboxSeat {
     pub seat: Seat<AlboxState>,
@@ -105,29 +107,62 @@ pub fn dispatch_evdev_key(
     key_state: KeyState,
     time_msec: u32,
 ) -> bool {
+    let (consumed, why) = route_evdev_key(state, code, key_state, time_msec);
+    let state = &*state;
+    debug_line(DEBUG_LOG_NAME, "COMPOSITOR_KEY_ROUTE", |out| {
+        format_key_route(
+            out,
+            code,
+            key_state == KeyState::Pressed,
+            state.focus_kind(),
+            why,
+        );
+    });
+    consumed
+}
+
+/// Append the ` evdev= state= focus= why=` fields of a key-route line.
+fn format_key_route(out: &mut String, evdev: u32, pressed: bool, focus: &str, why: &str) {
+    use std::fmt::Write;
+    let key_state = if pressed { "press" } else { "release" };
+    let _ = write!(
+        out,
+        " evdev={evdev} state={key_state} focus={focus} why={why}"
+    );
+}
+
+fn route_evdev_key(
+    state: &mut AlboxState,
+    code: u32,
+    key_state: KeyState,
+    time_msec: u32,
+) -> (bool, &'static str) {
     if let Some(recovery) = state.recovery.as_mut() {
         match recovery.feed(code, key_state == KeyState::Pressed) {
             Feed::Pass => {}
-            Feed::Consumed => return true,
+            Feed::Consumed => return (true, "recovery_consumed"),
             Feed::Trigger => {
                 recovery.write_stop_flag();
                 state.stop_requested = true;
-                return true;
+                return (true, "recovery_trigger");
             }
         }
     }
     if code == EVDEV_HOME {
         if key_state == KeyState::Released {
-            return true;
+            return (true, "home_release");
         }
         state.select_launcher();
-        return true;
+        return (true, "home");
     }
-    if !is_routed_key(code)
-        || !state.keyboard_focus_is_foreground()
-        || (code == EVDEV_M && !state.keyboard_focus_is_launcher())
-    {
-        return false;
+    if !is_routed_key(code) {
+        return (false, "unrouted_key");
+    }
+    if !state.keyboard_focus_is_foreground() {
+        return (false, "no_foreground_focus");
+    }
+    if code == EVDEV_M && !state.keyboard_focus_is_launcher() {
+        return (false, "menu_not_launcher");
     }
     let keyboard = state.seat.keyboard();
     let serial = SERIAL_COUNTER.next_serial();
@@ -139,7 +174,7 @@ pub fn dispatch_evdev_key(
         time_msec,
         |_, _, _| FilterResult::Forward,
     );
-    true
+    (true, "forwarded")
 }
 
 pub const DEFAULT_STOP_FLAG: &str = "/run/albox/stop";
@@ -283,6 +318,34 @@ pub fn xkb_to_evdev(xkb_code: u32) -> Option<u32> {
 #[cfg(test)]
 mod xkb_tests {
     use super::*;
+
+    #[test]
+    fn format_key_route_matches_grammar() {
+        let mut out = String::from("COMPOSITOR_KEY_ROUTE");
+        format_key_route(&mut out, 108, true, "launcher", "forwarded");
+        assert_eq!(
+            out,
+            "COMPOSITOR_KEY_ROUTE evdev=108 state=press focus=launcher why=forwarded"
+        );
+        let mut out = String::new();
+        format_key_route(&mut out, 1, false, "none", "no_foreground_focus");
+        assert_eq!(
+            out,
+            " evdev=1 state=release focus=none why=no_foreground_focus"
+        );
+        assert!(crate::state::flip_tests::line_grammar_ok(&format!(
+            "COMPOSITOR_KEY_ROUTE{out} t_ms=5"
+        )));
+    }
+
+    #[test]
+    fn key_route_closure_not_called_when_log_absent() {
+        let mut called = false;
+        debug_line("albox-t914-absent", "COMPOSITOR_KEY_ROUTE", |_| {
+            called = true
+        });
+        assert!(!called);
+    }
 
     #[test]
     fn xkb_remote_codes_map_to_routed_evdev_codes() {

@@ -35,6 +35,7 @@ dependencies = [
 name = "albox-compositor-core"
 version = "0.1.0"
 dependencies = [
+ "albox-ipc",
  "calloop 0.14.5",
  "smithay",
  "tempfile",
@@ -45,11 +46,12 @@ dependencies = [
 [[package]]
 name = "albox-ipc"
 version = "0.1.0"
-source = "git+https://github.com/albox-project/albox-ipc?rev=b1ad625239705bd519aaaf1ee21141a031398961#b1ad625239705bd519aaaf1ee21141a031398961"
+source = "git+https://github.com/albox-project/albox-ipc?rev=54ec144bbad3963bda885c8be28d2de11100377d#54ec144bbad3963bda885c8be28d2de11100377d"
 dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
