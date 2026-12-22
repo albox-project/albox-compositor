@@ -1,0 +1,439 @@
+# Problems and solutions
+
+Problems met in this compositor, and what we did about them. Search here before
+you debug.
+
+"The board" is the Z8 Pro: Mali-G31 GPU with the panfrost driver, and a separate
+sun4i display device. Measurements were made on it at 1720x1440, 60 Hz, with
+the GPU at 432 MHz.
+
+## Open problems
+
+- [Fullscreen animations do not reach 60 FPS](#fullscreen-animations-do-not-reach-60-fps)
+- [If the flip event never arrives, the screen freezes](#if-the-flip-event-never-arrives-the-screen-freezes)
+- [Without a monitor at start, the compositor exits](#without-a-monitor-at-start-the-compositor-exits)
+- [A new monitor does not get its own mode](#a-new-monitor-does-not-get-its-own-mode)
+- [A commit without a new buffer hides the window](#a-commit-without-a-new-buffer-hides-the-window)
+- [A shared memory client is killed: "Failed to mmap fd"](#a-shared-memory-client-is-killed-failed-to-mmap-fd)
+- [Removing an input device stops the keys](#removing-an-input-device-stops-the-keys)
+- [A key held during a focus change shows up in the next client](#a-key-held-during-a-focus-change-shows-up-in-the-next-client)
+- [The normal build and tests skip the board code](#the-normal-build-and-tests-skip-the-board-code)
+- [clippy fails with the `host` feature](#clippy-fails-with-the-host-feature)
+- [`launcher_disconnect_frees_slot` fails at random](#launcher_disconnect_frees_slot-fails-at-random)
+- [The kiosk smoke test does not prove the Back key](#the-kiosk-smoke-test-does-not-prove-the-back-key)
+- [The desktop smoke test hangs inside Xwayland](#the-desktop-smoke-test-hangs-inside-xwayland)
+- [The board smoke test cannot pass](#the-board-smoke-test-cannot-pass)
+
+## How to add an entry
+
+Copy this block to the end of the matching area:
+
+```markdown
+### Short name of the problem
+
+- **Symptom:** what you see.
+- **Cause:** why it happens. Start with "Likely:" if it is not proven.
+- **Solution:** what fixed it, with the commit. For an open problem: the
+  workaround, or "None yet".
+- **Status:** solved, open, or not possible.
+- **Proof:** the test, log line or measurement. Leave it out if there is none.
+```
+
+- Use short, plain sentences.
+- Do not use task ids or personal names. Commit hashes are fine.
+- When an open problem is solved, change its entry. Do not add a second one.
+- Keep the list of open problems above in step with the entries.
+
+## Display and rendering
+
+### The compositor exits at start: "No supported plane buffer format found"
+
+- **Symptom:** no picture. The log ends with this error.
+- **Cause:** we took the first format that EGL offers. On the board that is
+  AB4H, a 64-bit float format, and the display plane cannot show it.
+- **Solution:** use only formats that both the plane and EGL support, and try
+  8-bit RGB first (334260d).
+- **Status:** solved.
+- **Proof:** the board log shows XR24 selected and page flips completing.
+
+### A client draws in software although the board has a GPU
+
+- **Symptom:** the client reports `softpipe` as its renderer.
+- **Cause:** the display and the GPU are two devices on this board. Our dmabuf
+  feedback named the display device, so Mesa found no GPU there.
+- **Solution:** name the GPU render node, `/dev/dri/renderD128`, in the feedback
+  (334260d).
+- **Status:** solved.
+- **Proof:** the board client reports `Mali-G31 (Panfrost)`.
+
+### Page flips complete but only the background is visible
+
+- **Symptom:** the log shows completed flips, but no client is on the screen.
+- **Cause:** a flip that only clears the screen also completes. We counted it as
+  success.
+- **Solution:** each flip line has a kind: `CLIENT_CONTENT`, `CLEAR_ONLY` or
+  `ERROR_SCREEN`. Only `CLIENT_CONTENT` proves that a client was drawn
+  (334260d, 8688c47).
+- **Status:** solved.
+
+### Animations are slow because clients wait for a timer
+
+- **Symptom:** the launcher ran at about 14 FPS, but it needed only about 5 ms of
+  CPU time per frame.
+- **Cause:** we read from and wrote to clients only in a 16 ms timer. Each frame
+  waited for the timer twice: once for the frame callback, once for the commit.
+- **Solution:** handle clients as soon as they write, render on commit and on
+  vblank, and send frame callbacks before waiting for the GPU (d789314).
+- **Status:** solved. What limits the frame rate now is the next entry.
+- **Proof:** on the board the launcher frame interval went from 70-76 ms to
+  49-50 ms. The median key delay went from 1-13 ms to 0.1-0.2 ms.
+
+### Fullscreen animations do not reach 60 FPS
+
+- **Symptom:** the launcher's drawer animation runs at about 35 FPS and its app
+  grid animation at about 31 FPS.
+- **Cause:** the GPU is the limit. One frame takes about 20 ms (drawer) or 24 ms
+  (app grid) in the launcher, plus about 7 ms in the compositor. 60 FPS allows
+  16.7 ms for both together.
+- **Solution:** none yet. A lighter launcher already brought the drawer from
+  about 39 ms and 20 FPS to these numbers.
+- **Status:** open.
+- **Proof:** panfrost per-process GPU counters and page flip times on the board.
+
+### Every client frame caused two page flips
+
+- **Symptom:** the log shows two `CLIENT_CONTENT` flips for one client commit.
+- **Cause:** we also rendered when nothing was new. The buffer we then draw into
+  is two frames old, so smithay repaints the last change and queues a second,
+  identical picture.
+- **Solution:** render only when something changed (d789314).
+- **Status:** solved.
+- **Proof:** test `one_flip_per_commit`. The board shows one flip per commit.
+
+### The compositor used CPU time while nothing moved
+
+- **Symptom:** 4 to 7% of one core with a still picture.
+- **Cause:** every timer tick rendered, printed a line and copied an event list
+  that never stopped growing.
+- **Solution:** an idle tick renders nothing. The event list holds at most 4096
+  entries (d789314).
+- **Status:** solved.
+- **Proof:** test `idle_tick_skips_render`. The board shows `renders=0` and
+  0.5-0.7% of one core.
+
+### A failed page flip could lose the last frame
+
+- **Symptom:** the screen would keep the old picture until the next change. Found
+  by reading the code, not seen on the board.
+- **Cause:** smithay counts the frame as drawn before the flip can fail. The next
+  render then finds nothing to do.
+- **Solution:** after a failed or lost flip, reset the buffers and repaint
+  everything on the next tick (d789314).
+- **Status:** solved.
+- **Proof:** tests `failed_queue_without_reset_loses_the_frame`,
+  `failed_queue_is_repainted_on_the_next_tick` and `lost_flip_is_repainted`.
+  They use a fake display, not the real one.
+
+### If the flip event never arrives, the screen freezes
+
+- **Symptom:** no new frame would be drawn. Found by reading the code, never seen.
+- **Cause:** we wait for the event of the last flip and have no timeout.
+- **Solution:** none yet. We accept this until it is seen.
+- **Status:** open.
+
+### The frame statistics showed no buffers and no commit delay
+
+- **Symptom:** the debug log showed `dmabuf=0 shm=0` and a delay of 0 ms. This led
+  us to the wrong conclusion that the GPU was not the limit.
+- **Cause:** smithay takes the buffer out of the surface state during a commit.
+  Our statistics looked for it after that.
+- **Solution:** read the buffer type first (d789314). The fault was in 2c5bd59.
+- **Status:** solved.
+- **Proof:** test `commit_counts_buffer_type_and_marks_dirty`. The board shows
+  `dmabuf` above 0.
+
+### Without a monitor at start, the compositor exits
+
+- **Symptom:** `BOARD_DRM_FATAL no connected HDMI connector`, then exit code 1.
+  Found by reading the code, not seen on the board.
+- **Cause:** we look for a connected HDMI monitor once at start and treat "none"
+  as a fatal error.
+- **Solution:** none yet. Connect the monitor before the start.
+- **Status:** open.
+
+### A new monitor does not get its own mode
+
+- **Symptom:** after the monitor is changed while the compositor runs, the old
+  screen mode stays. Found by reading the code, not seen on the board.
+- **Cause:** we choose the mode only when we open the display. On a hotplug event
+  we only activate the display again and repaint.
+- **Solution:** none yet. Restart the compositor to choose the mode again.
+- **Status:** open.
+
+## Windows and surfaces
+
+### The launcher connects but is never shown or focused
+
+- **Symptom:** the client runs, but it gets no keyboard focus.
+- **Cause:** a client makes one commit without a buffer before its first picture.
+  This is normal in xdg-shell. We treated it as an unmap and stopped trusting the
+  client.
+- **Solution:** only a commit after a first buffer can be an unmap (e4fe6e0,
+  334260d).
+- **Status:** solved.
+- **Proof:** test `initial_empty_commit_keeps_trust_and_real_unmap_revokes_it`.
+
+### The launcher is small and sits in the top left corner
+
+- **Symptom:** the launcher does not fill the screen.
+- **Cause:** the configure event had no size, so the client chose its own.
+- **Solution:** configure the launcher as fullscreen with the output size, and
+  send it again when the mode changes (96a9f65).
+- **Status:** solved.
+- **Proof:** test `trusted_launcher_is_configured_fullscreen_at_output_size`.
+
+### After Home, the app still covers the launcher
+
+- **Symptom:** the launcher has the focus, but the app stays visible. Found in
+  review, by reading the code.
+- **Cause:** Home changed only the keyboard focus, not what was drawn. Focus could
+  also go to a launcher that had no picture.
+- **Solution:** keep one foreground window and use it for drawing and for focus.
+  Only a window with a buffer can get the focus (ba6de47).
+- **Status:** solved.
+- **Proof:** tests `kiosk_two_apps_home_exit_foreground_and_keys` and
+  `kiosk_unmapped_launcher_no_fallback_keys`.
+
+### A commit without a new buffer hides the window
+
+- **Symptom:** a client that commits other state, but no new buffer, would lose
+  its place on the screen and its focus. Found by reading the code, not
+  reproduced.
+- **Cause:** we take "no new buffer in this commit" as an unmap. In Wayland only a
+  null buffer unmaps a window.
+- **Solution:** none yet. The launcher is not affected, because it sends a buffer
+  with every frame.
+- **Status:** open.
+
+### A shared memory client is killed: "Failed to mmap fd"
+
+- **Symptom:** the client gets a `wl_shm` protocol error and exits.
+- **Cause:** smithay 0.7.0 maps client memory for reading and writing. Linux
+  refuses this if the client sealed the memory against writing (`F_SEAL_WRITE`).
+- **Solution:** the client must not use the write seal. Seals against growing and
+  shrinking are fine. The limit in the compositor remains.
+- **Status:** open. The client we hit it with is fixed.
+- **Proof:** the client's test fails with the write seal and passes without it.
+  After the fix its first picture appeared on the board.
+
+## Input
+
+### Remote keys do nothing on the board
+
+- **Symptom:** key events arrive, but no key is recognised.
+- **Cause:** smithay reports XKB key codes. They are the kernel codes plus 8.
+- **Solution:** subtract 8 once, where the event enters (334260d).
+- **Status:** solved.
+- **Proof:** test `xkb_remote_codes_map_to_routed_evdev_codes`, and a run with the
+  real remote on the board.
+
+### Input devices are not reported until the first key press
+
+- **Symptom:** the log shows no input device after start. All of them appear at
+  the first key press.
+- **Cause:** libinput puts the first devices in a queue but does not wake the
+  event loop.
+- **Solution:** empty this queue right after the seat is assigned (056ba0a).
+- **Status:** solved.
+- **Proof:** a probe on the board showed the devices only after a key. With the
+  fix, all three board runs reported them at start.
+
+### Removing an input device stops the keys
+
+- **Symptom:** after any input device is removed, keys no longer reach the window
+  in front. Found by reading the code, not reproduced.
+- **Cause:** we clear the keyboard focus for every removed device, even if another
+  keyboard or remote is still there. Adding a device does not set the focus
+  again.
+- **Solution:** none yet. Pressing Home on a remaining device brings the launcher
+  to the front and gives it the focus.
+- **Status:** open.
+
+### The Menu key does nothing in the launcher
+
+- **Symptom:** the key reaches the launcher, but the launcher ignores it.
+- **Cause:** the default keymap gives this key the name `XF86MenuKB`. The
+  launcher's toolkit turns that into empty text.
+- **Solution:** change the keymap so that the key is `Menu` (b9777b6).
+- **Status:** solved.
+- **Proof:** test `kiosk_keyboard_focus_trust_and_restart`. It fails without the
+  change.
+
+### The launcher never sees the Home key
+
+- **Symptom:** Home does nothing while the launcher is in front.
+- **Cause:** the compositor always kept Home for itself.
+- **Solution:** send Home to the launcher when it is in front and has the focus.
+  From an app, Home still returns to the launcher and no client sees it. A held
+  Home is released before the focus moves (275452e).
+- **Status:** solved. Not checked on the board yet.
+- **Proof:** test `kiosk_two_apps_home_exit_foreground_and_keys`.
+
+### The launcher loses the keyboard focus and gets it back for no reason
+
+- **Symptom:** the client gets a leave and a new enter although nothing changed.
+- **Cause:** each focus update cleared the focus and set it again. The kiosk smoke
+  test even expected this.
+- **Solution:** do nothing if the launcher already has the focus. In the smoke
+  test, losing the focus is now a failure (e4fe6e0).
+- **Status:** solved.
+- **Proof:** `tests/smoke-host-kiosk.sh` passes. Its client stops with an error if
+  it loses the focus.
+
+### A key held during a focus change shows up in the next client
+
+- **Symptom:** the next client would be told that the key is already pressed. The
+  release of the M key could also get lost. Found by reading the code.
+- **Cause:** smithay lists all keys that are still held when a client gets the
+  focus.
+- **Solution:** none yet. Only Home is handled (275452e).
+- **Status:** open.
+
+## Start, stop and clients
+
+### The compositor does not start as a normal user: EGL display error
+
+- **Symptom:** it exits with an EGL display error. Mesa reports "Permission
+  denied" for `/dev/dri/renderD128`.
+- **Cause:** seatd opens the display and input devices for us, but Mesa opens the
+  GPU node by itself. Only root could open that node.
+- **Solution:** give the compositor's user access to `/dev/dri` through a group and
+  a device rule. This is done in the system image, not here. Do not run the
+  compositor as root.
+- **Status:** solved.
+
+### The compositor does not start: `XDG_RUNTIME_DIR`
+
+- **Symptom:** `BOARD_DRM_FATAL wayland socket: Environment variable
+  XDG_RUNTIME_DIR is not set or invalid`.
+- **Cause:** the service that started it did not set the variable.
+- **Solution:** set it to a directory that belongs to the compositor's user, with
+  mode 0700. This is done in the system image.
+- **Status:** solved.
+- **Proof:** the compositor stays up on the board when the service starts it.
+
+### The launcher cannot start again: `launcher_exists`
+
+- **Symptom:** after the launcher exits, the next `mint_client` request for it is
+  refused.
+- **Cause:** the place for the launcher became free only when the control
+  connection closed.
+- **Solution:** free it when the launcher's connection closes (c9c1bc2).
+- **Status:** solved.
+- **Proof:** test `launcher_disconnect_frees_slot`. It fails without the fix. For
+  the test itself, see "Tests" below.
+
+### A client stays connected after we end it
+
+- **Symptom:** the client's socket stays open after the control connection closes.
+- **Cause:** the Wayland library frees an ended client only when its socket has
+  another event.
+- **Solution:** also shut down our end of the socket (a39ae00).
+- **Status:** solved.
+- **Proof:** test `control_disconnect_resets`. It fails without the shutdown.
+
+### SIGTERM did not stop the compositor cleanly on the board
+
+- **Symptom:** child processes and the display were not cleaned up.
+- **Cause:** only the desktop backend handled the signal.
+- **Solution:** one handler for both backends. It ends the child processes,
+  releases the display and exits with 0 (b01d366).
+- **Status:** solved.
+- **Proof:** the tests in `bins/albox-compositor/tests/shutdown.rs`, and board runs
+  with SIGTERM and SIGINT.
+
+## Build and CI
+
+### The normal build and tests skip the board code
+
+- **Symptom:** `cargo test` and CI pass although `drm.rs` or `udev.rs` does not
+  compile.
+- **Cause:** this code needs the `drm` feature, which is off by default. It needs C
+  libraries that CI does not have.
+- **Solution:** run `cargo check --features drm` against the board's sysroot, or
+  build the Yocto recipe. Keep logic that needs tests in
+  `albox-compositor-core`. See [ci.md](ci.md).
+- **Status:** open.
+
+### The first CI runs failed
+
+- **Symptom:** clippy failed, and then the build could not find `xkbcommon`.
+- **Cause:** CI uses the newest stable Rust, and its clippy reported
+  `drain_collect`. The CI machine also had no `libxkbcommon-dev`.
+- **Solution:** fix the code (4fd32fc) and install the package (9b57675). A new
+  Rust release can bring new clippy errors again.
+- **Status:** solved.
+- **Proof:** CI passes on 9b57675.
+
+### clippy fails with the `host` feature
+
+- **Symptom:** `cargo clippy --features host -- -D warnings` stops at
+  `Option::is_none_or` in `launcher.rs`.
+- **Cause:** we declare Rust 1.80.1, and this function came with 1.82. CI does not
+  build this feature, so it does not notice.
+- **Solution:** none yet. `map_or(true, ...)` does the same and is what `state.rs`
+  uses.
+- **Status:** open.
+
+## Tests
+
+### `launcher_disconnect_frees_slot` fails at random
+
+- **Symptom:** the test sometimes fails, mostly when it runs on one CPU.
+- **Cause:** the test expects to see the launcher connected. Connect and disconnect
+  can both be handled in one step, so it never sees it. The second client can also
+  close before the last check.
+- **Solution:** none yet. `taskset -c 0` makes it fail often enough to study.
+- **Status:** open.
+- **Proof:** 182 of 200 runs failed on one CPU, and 2 of 200 on a busy machine.
+
+### The kiosk smoke test does not prove the Back key
+
+- **Symptom:** `tests/smoke-host-kiosk.sh` passes even if key 1 (Back) never
+  arrives.
+- **Cause:** it searches for `CLIENT_KEY_PRESSED 1`. That text is also part of the
+  lines for keys 102, 103, 105, 106, 108 and 139. The script also does not check
+  that Home is released.
+- **Solution:** none yet. The script must match the whole number.
+- **Status:** open.
+
+### Test clients saw every key twice
+
+- **Symptom:** one key press was recorded two times.
+- **Cause:** the test client created two keyboards on the same seat.
+- **Solution:** create one keyboard only (e4fe6e0, 275452e).
+- **Status:** solved.
+
+### The desktop smoke test hangs inside Xwayland
+
+- **Symptom:** `tests/smoke-host.sh` times out and the compositor window shows no
+  frame. Seen only before e4fe6e0.
+- **Cause:** Likely: the graphics driver waits for the outer display, here
+  Xwayland. The process was blocked in the driver's X11 code.
+- **Solution:** e4fe6e0 changed the drawing loop, and the test then passed in a
+  Wayland session. It was not tried again inside Xwayland, so this may be solved.
+- **Status:** open.
+
+### The board smoke test cannot pass
+
+- **Symptom:** `tests/board/smoke-drm.sh` would stop with `no-trusted-client`, even
+  if the picture is correct. Found by reading the code, not run.
+- **Cause:** the script waits for log text that we do not print.
+  `BOARD_CLIENT_TRUSTED` was removed in 7d9d781. `BOARD_DRM_FLIP_QUEUED kind=`
+  never existed, because the line has `id=<n>` before `kind=`. With only the first
+  one corrected, the script would stop with
+  `no-first-client-content-flip-complete`.
+- **Solution:** none yet. Wait for a line that we do print, and correct the three
+  flip patterns. Then also wait for a higher flip id after the second picture:
+  since d789314 there is no extra flip that raises it.
+- **Status:** open.

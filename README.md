@@ -2,8 +2,9 @@
 
 Rust Wayland compositor scaffold for Albox. This is child 1 of T720: it establishes the
 workspace, pins Smithay 0.7.0, and proves a real xdg-shell client can configure, ack,
-attach an shm buffer, be composited, and receive a frame callback. It does not implement
-the board backend, input devices, launcher policy, or an SGC bridge.
+attach an shm buffer, be composited, and receive a frame callback. The board backend,
+keyboard and IR remote input, and launcher policy are implemented too. There is no SGC
+bridge.
 
 ## Workspace
 
@@ -22,7 +23,8 @@ needs only a Unix socket and a private runtime directory.
 
 Smithay is pinned to exactly 0.7.0 with only the features used here:
 `wayland_frontend`, `renderer_test`, `backend_winit` (which pulls its GL/EGL dependencies).
-No DRM, udev, libseat, libinput, layer-shell, or dmabuf features are enabled.
+The `drm` feature adds Smithay's DRM, GBM, EGL, GL, udev, libinput and libseat features,
+and the compositor then offers dmabuf to clients. Layer-shell is not implemented.
 
 ### Yocto cross-Rust check (board packaging, not this row)
 
@@ -55,8 +57,10 @@ The server advertises `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_output`
 and `xdg_wm_base`. It sends an initial xdg configure before the client attaches a buffer,
 requires the client's ack, maps surfaces on buffer commit, composites committed shm content
 onto one nested output, and sends `wl_surface.frame` callbacks only after a render tick.
-Client disconnect unmaps surfaces. Seat capabilities are advertised without routing input;
-focus, keyboard, mouse and IR mapping are T722. No DRM/udev backend (T723).
+Client disconnect unmaps surfaces. The seat has a keyboard, but no pointer or touch.
+Navigation keys from a keyboard or IR remote go to the focused window; the rules are in
+[`docs/control.md`](docs/control.md). The DRM/udev backend is described under
+"Board DRM backend" below.
 
 ## Tests
 
@@ -87,9 +91,11 @@ not board GPU/HDMI proof.
 
 The `drm` feature builds the board backend: libseat session + libinput via udev,
 GBM/EGL GLES rendering, one connected HDMI connector, preferred DRM mode with a
-documented fallback, and KMS page flips. Frame callbacks are sent only after a
-successful `frame_submitted`; failed render/import/flip paths emit no callback and
-no success marker. On a real `PauseSession` the DRM device is paused and dropped;
+documented fallback, and KMS page flips. Frame callbacks are sent as soon as a
+frame is rendered, before the GPU wait and the page flip. If the render changed no
+pixels, the 16 ms timer sends them. If the render fails, no callback is sent.
+`BOARD_DRM_FLIP_COMPLETE` is printed only after a successful `frame_submitted`.
+On a real `PauseSession` the DRM device is paused and dropped;
 on `ActivateSession` the card is reopened through libseat, the HDMI output is
 reinitialised, and a fresh frame is queued. Pixman is not a success path.
 
@@ -100,8 +106,7 @@ stable priority order (8-bit RGB first), logs both lists and the selected
 longer picks the first arbitrary EGL format (the board previously selected AB4H,
 a 64-bit half-float format the plane cannot scan out). Note Smithay 0.7's
 `DrmOutput::format()` returns only the fourcc; modifier diagnostics come from the
-plane/allocator logs. Frame callbacks are delivered only from a matching DRM
-vblank notifier event after `queue_frame`, never from the 16 ms timer.
+plane/allocator logs.
 
 Mode choice: the EDID preferred HDMI mode is used by default and all modes are
 logged. On the observed LC34G55T EDID this is 1720x1440@60, not a bug. To select
