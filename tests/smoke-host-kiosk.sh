@@ -156,6 +156,12 @@ wait_for_marker "$compositor_log" 'CLIENT_KEYBOARD_ENTER' 200 || {
   echo "launcher never observed a keyboard enter" >&2
   cat "$compositor_log" >&2; exit 1
 }
+send_key 102 1
+wait_for_marker "$compositor_log" 'CLIENT_KEY_PRESSED 102' 200 || {
+  echo "HOME did not reach the focused launcher" >&2
+  cat "$compositor_log" >&2; exit 1
+}
+send_key 102 0
 for code in 103 108 105 106 28 1 139; do
   send_key "$code" 1
   sleep 0.08
@@ -168,15 +174,6 @@ for code in 103 28 1; do
     cat "$compositor_log" >&2; exit 1
   }
 done
-
-send_key 102 1
-sleep 0.1
-send_key 102 0
-sleep 0.1
-if grep -q 'CLIENT_KEY_PRESSED 102' "$compositor_log"; then
-  echo "HOME leaked to client" >&2
-  exit 1
-fi
 grep -q 'CLIENT_KEYBOARD_ENTER' "$compositor_log" || { echo "no client-observed keyboard enter" >&2; exit 1; }
 grep -q 'COMPOSITOR_FRAME_RENDERED pixel=00ff40ff' "$compositor_log" || {
   echo "compositor did not render trusted launcher pixel" >&2

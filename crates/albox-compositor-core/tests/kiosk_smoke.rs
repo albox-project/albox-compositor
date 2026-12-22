@@ -11,6 +11,7 @@ use albox_compositor_core::{
 use smithay::backend::input::KeyState;
 use smithay::output::Mode;
 use smithay::reexports::wayland_server::{Display, ListeningSocket, Resource};
+use smithay::utils::SERIAL_COUNTER;
 use wayland_client::protocol::wl_callback::WlCallback;
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::WlKeyboard;
@@ -34,6 +35,8 @@ struct Observed {
     ack_serial: Option<u32>,
     frame_done: bool,
     enter: usize,
+    /// Keys listed as held by every wl_keyboard.enter.
+    enter_keys: Vec<u32>,
     leave: usize,
     keys: Vec<(u32, u32, u32)>,
     keymap: Option<String>,
@@ -145,7 +148,13 @@ impl Dispatch<WlKeyboard, ()> for ClientData {
         use wayland_client::protocol::wl_keyboard::Event;
         let mut observed = state.observed.lock().unwrap();
         match event {
-            Event::Enter { .. } => observed.enter += 1,
+            Event::Enter { keys, .. } => {
+                observed.enter += 1;
+                observed.enter_keys.extend(
+                    keys.chunks_exact(4)
+                        .map(|c| u32::from_ne_bytes(c.try_into().unwrap())),
+                );
+            }
             Event::Leave { .. } => observed.leave += 1,
             Event::Key {
                 key, state, time, ..
@@ -338,14 +347,13 @@ impl SurfaceClient {
                 && data.shm.is_some()
                 && data.wm_base.is_some()
                 && data.seat.is_some()
+                && data.keyboard.is_some()
             {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        let qh = queue.handle();
-        let seat = data.seat.clone().expect("wl_seat");
-        let _keyboard = seat.get_keyboard(&qh, ());
+        assert!(data.keyboard.is_some(), "wl_keyboard");
         Self {
             conn,
             queue,
@@ -486,6 +494,26 @@ fn wait_connect(path: &std::path::Path) -> UnixStream {
     panic!("socket never appeared: {}", path.display());
 }
 
+/// The pressed values of all Home events, in order, and how often an enter listed
+/// Home as held. Clears both records.
+fn take_home(client: &SurfaceClient) -> (Vec<u32>, usize) {
+    let mut observed = client.observed.lock().unwrap();
+    let events = observed
+        .keys
+        .iter()
+        .filter(|(key, _, _)| *key == EVDEV_HOME)
+        .map(|(_, pressed, _)| *pressed)
+        .collect();
+    let held = observed
+        .enter_keys
+        .iter()
+        .filter(|key| **key == EVDEV_HOME)
+        .count();
+    observed.keys.clear();
+    observed.enter_keys.clear();
+    (events, held)
+}
+
 fn key_sequence(state: &mut AlboxState, codes: &[u32]) {
     for code in codes {
         dispatch_evdev_key(state, *code, KeyState::Pressed, 100);
@@ -534,6 +562,7 @@ fn host_focus_gate_blocks_ack_and_home_until_focus_returns() {
         "gated keys must not reach launcher"
     );
     drop(observed);
+    assert_eq!(take_home(&launcher), (vec![], 0), "gated HOME");
 
     harness.state.set_host_focus_gate(Some(true));
     launcher.wait_for(&mut harness, |o| o.enter > gated_enters);
@@ -600,6 +629,7 @@ fn kiosk_keyboard_focus_trust_and_restart() {
         EVDEV_MENU,
         EVDEV_HOME,
     ];
+    let leaves = launcher.observed.lock().unwrap().leave;
     key_sequence(&mut harness.state, &codes);
     for _ in 0..30 {
         launcher.dispatch(&mut harness);
@@ -631,13 +661,7 @@ fn kiosk_keyboard_focus_trust_and_restart() {
             launcher.key(code),
         );
     }
-    assert!(
-        !observed
-            .keys
-            .iter()
-            .any(|(key, _, _)| *key == launcher.key(EVDEV_HOME)),
-        "HOME must not reach client"
-    );
+    assert_eq!(observed.leave, leaves, "HOME must not move focus");
     assert!(observed.keys.iter().all(|(_, _, time)| *time >= 100));
     {
         use smithay::input::keyboard::{keysyms, xkb};
@@ -666,6 +690,11 @@ fn kiosk_keyboard_focus_trust_and_restart() {
             "EVDEV_MENU (139) must not resolve to XF86MenuKB (0x1008ff65)"
         );
 
+        assert_eq!(
+            patched_state.key_get_one_sym((EVDEV_HOME + 8).into()),
+            xkb::Keysym::from(keysyms::KEY_Home),
+        );
+
         let base =
             xkb::Keymap::new_from_names(&ctx, "", "", "", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
                 .expect("compile unpatched base keymap");
@@ -678,6 +707,7 @@ fn kiosk_keyboard_focus_trust_and_restart() {
             EVDEV_ENTER,
             EVDEV_BACK,
             albox_compositor_core::input::EVDEV_M,
+            EVDEV_HOME,
             127,
         ] {
             assert_eq!(
@@ -688,6 +718,7 @@ fn kiosk_keyboard_focus_trust_and_restart() {
         }
     }
     drop(observed);
+    assert_eq!(take_home(&launcher), (vec![1, 0], 0), "focused launcher");
 
     harness.trust_next(false);
     let mut fake = SurfaceClient::connect(&mut harness);
@@ -726,6 +757,8 @@ fn kiosk_keyboard_focus_trust_and_restart() {
         "rendered surface belongs to trusted launcher",
     );
 
+    assert!(harness.state.keyboard_focus_is_launcher());
+    dispatch_evdev_key(&mut harness.state, EVDEV_HOME, KeyState::Pressed, 100);
     drop(launcher);
     harness.pump(20);
     assert!(
@@ -749,6 +782,18 @@ fn kiosk_keyboard_focus_trust_and_restart() {
         relaunched.wait_for(&mut harness, |o| o.enter > 0),
         "restart keyboard enter"
     );
+    dispatch_evdev_key(&mut harness.state, EVDEV_HOME, KeyState::Released, 110);
+    for _ in 0..20 {
+        relaunched.dispatch(&mut harness);
+        fake.dispatch(&mut harness);
+    }
+    assert_eq!(take_home(&relaunched), (vec![], 0), "stale release");
+    assert_eq!(take_home(&fake), (vec![], 0), "stale release");
+    key_sequence(&mut harness.state, &[EVDEV_HOME]);
+    for _ in 0..20 {
+        relaunched.dispatch(&mut harness);
+    }
+    assert_eq!(take_home(&relaunched), (vec![1, 0], 0), "nothing stuck");
     key_sequence(&mut harness.state, &[EVDEV_UP, EVDEV_ENTER]);
     for _ in 0..20 {
         relaunched.dispatch(&mut harness);
@@ -1193,6 +1238,63 @@ fn kiosk_two_apps_home_exit_foreground_and_keys() {
         .keys
         .iter()
         .any(|(key, pressed, _)| *key == launcher.key(50) && *pressed == 1));
+
+    macro_rules! homes {
+        () => {{
+            for _ in 0..15 {
+                launcher.dispatch(&mut h);
+                one.dispatch(&mut h);
+                two.dispatch(&mut h);
+            }
+            [take_home(&launcher), take_home(&one), take_home(&two)]
+        }};
+    }
+    let none = || (Vec::new(), 0);
+    let once = || (vec![1, 0], 0);
+    let home = |state: &mut AlboxState, key_state| {
+        dispatch_evdev_key(state, EVDEV_HOME, key_state, 100);
+    };
+    // The Home press+release above switched from app "one".
+    assert_eq!(homes!(), [none(), none(), none()], "from app");
+    press_release(&mut h.state, &[], EVDEV_HOME);
+    assert_eq!(homes!(), [once(), none(), none()], "on launcher");
+
+    home(&mut h.state, KeyState::Pressed);
+    h.state.activate_app("two").unwrap();
+    home(&mut h.state, KeyState::Released);
+    assert_eq!(homes!(), [once(), none(), none()], "app switch while held");
+
+    h.state.show_error("boom");
+    home(&mut h.state, KeyState::Pressed);
+    h.state.clear_error();
+    home(&mut h.state, KeyState::Released);
+    assert!(h.state.keyboard_focus_is_launcher());
+    assert_eq!(
+        homes!(),
+        [none(), none(), none()],
+        "pressed on error screen"
+    );
+
+    home(&mut h.state, KeyState::Pressed);
+    h.state.show_error("boom");
+    h.state.clear_error();
+    home(&mut h.state, KeyState::Released);
+    assert!(h.state.keyboard_focus_is_launcher());
+    assert_eq!(homes!(), [once(), none(), none()], "error while held");
+
+    h.state.activate_app("one").unwrap();
+    let launcher_surface = h.state.mapped_surfaces()[1].clone();
+    let keyboard = h.state.seat.keyboard();
+    keyboard.set_focus(
+        &mut h.state,
+        Some(launcher_surface),
+        SERIAL_COUNTER.next_serial(),
+    );
+    assert!(h.state.keyboard_focus_is_launcher());
+    press_release(&mut h.state, &[], EVDEV_HOME);
+    assert_eq!(homes!(), [none(), none(), none()], "launcher behind app");
+    assert_eq!(h.state.mapped_surfaces().len(), 1);
+
     h.state.activate_app("two").unwrap();
     two.unmap();
     for _ in 0..12 {
@@ -1488,6 +1590,15 @@ fn scene_change_marks_dirty() {
     assert_eq!(renders_now(&mut h.state), 1, "activate_app");
     h.state.select_launcher();
     assert_eq!(renders_now(&mut h.state), 1, "select_launcher");
+    h.state.activate_app("one").unwrap();
+    assert_eq!(renders_now(&mut h.state), 1);
+
+    dispatch_evdev_key(&mut h.state, EVDEV_HOME, KeyState::Pressed, 100);
+    assert_eq!(renders_now(&mut h.state), 1, "Home from app");
+    dispatch_evdev_key(&mut h.state, EVDEV_HOME, KeyState::Released, 110);
+    assert_eq!(renders_now(&mut h.state), 0, "swallowed release");
+    key_sequence(&mut h.state, &[EVDEV_HOME]);
+    assert_eq!(renders_now(&mut h.state), 0, "forwarded Home");
     h.state.activate_app("one").unwrap();
     assert_eq!(renders_now(&mut h.state), 1);
 

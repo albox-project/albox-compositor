@@ -150,7 +150,15 @@ fn route_evdev_key(
     }
     if code == EVDEV_HOME {
         if key_state == KeyState::Released {
+            if release_forwarded_home(state, Some(time_msec)) {
+                return (true, "forwarded");
+            }
             return (true, "home_release");
+        }
+        if state.keyboard_focus_is_launcher() && state.keyboard_focus_is_foreground() {
+            state.home_forwarded = Some(time_msec);
+            forward_key(state, code, key_state, time_msec);
+            return (true, "forwarded");
         }
         state.select_launcher();
         return (true, "home");
@@ -164,6 +172,11 @@ fn route_evdev_key(
     if code == EVDEV_M && !state.keyboard_focus_is_launcher() {
         return (false, "menu_not_launcher");
     }
+    forward_key(state, code, key_state, time_msec);
+    (true, "forwarded")
+}
+
+fn forward_key(state: &mut AlboxState, code: u32, key_state: KeyState, time_msec: u32) {
     let keyboard = state.seat.keyboard();
     let serial = SERIAL_COUNTER.next_serial();
     keyboard.input::<(), _>(
@@ -174,7 +187,18 @@ fn route_evdev_key(
         time_msec,
         |_, _, _| FilterResult::Forward,
     );
-    (true, "forwarded")
+}
+
+/// Releases a Home press that the launcher received, at `time_msec` or else at the
+/// press time. Returns false if there is none. Focus is not rechecked: callers may
+/// already have changed it.
+pub(crate) fn release_forwarded_home(state: &mut AlboxState, time_msec: Option<u32>) -> bool {
+    let Some(pressed_at) = state.home_forwarded.take() else {
+        return false;
+    };
+    let time_msec = time_msec.unwrap_or(pressed_at);
+    forward_key(state, EVDEV_HOME, KeyState::Released, time_msec);
+    true
 }
 
 pub const DEFAULT_STOP_FLAG: &str = "/run/albox/stop";

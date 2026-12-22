@@ -303,6 +303,8 @@ pub struct AlboxState {
     pub recovery: Option<crate::input::Recovery>,
     /// Set when the recovery chord fired; the backend turns it into a clean shutdown.
     pub stop_requested: bool,
+    /// Time of a Home press the launcher received and whose release it has not seen.
+    pub(crate) home_forwarded: Option<u32>,
     /// Escaped reason of the compositor-owned error screen, when shown.
     error: Option<String>,
     client_labels: std::collections::HashMap<ClientId, String>,
@@ -373,6 +375,7 @@ impl AlboxState {
             kiosk_mode: false,
             recovery: None,
             stop_requested: false,
+            home_forwarded: None,
             error: None,
             client_labels: std::collections::HashMap::new(),
             foreground: None,
@@ -741,6 +744,7 @@ impl AlboxState {
     }
 
     fn clear_keyboard_focus_silent(&mut self) {
+        crate::input::release_forwarded_home(self, None);
         let serial = SERIAL_COUNTER.next_serial();
         self.seat.keyboard().set_focus(self, None, serial);
         self.launcher_focus_serial = None;

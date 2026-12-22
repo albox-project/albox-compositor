@@ -17,8 +17,9 @@ Implemented in `bins/albox-compositor/src/control.rs`; backend wiring is a later
 - Request `activate_app{label}` accepts only the exact label of one live minted app
   with one configured, buffer-mapped xdg toplevel. An unavailable, unmapped,
   launcher or ambiguous label gets `app_unavailable` without changing focus.
-  Home returns to the launcher; physical M (evdev 50) goes only to a focused
-  launcher. D-pad, Enter and Back go to the focused foreground window.
+  Home goes to the launcher when it is focused; from an app it returns to the
+  launcher, and neither press nor release reaches any client. Physical M (evdev 50)
+  goes only to a focused launcher. D-pad, Enter and Back go to the focused foreground window.
   `CONTROL_APP_FOCUS label=<id>` denotes a real seat transition;
   `CONTROL_APP_PRESENTED label=<id>` denotes the first successful submitted
   frame containing that activation, not a mint or a frame callback.
@@ -31,7 +32,8 @@ Implemented in `bins/albox-compositor/src/control.rs`; backend wiring is a later
   `clear_error` removes it and restores the mapped foreground focus. The error survives a control
   disconnect; the dispatcher clears it. A non-string reason gets `bad_request`.
 - In kiosk mode only the selected mapped app is drawn above the mapped trusted
-  launcher; Home hides the app and restores launcher-only display. Without labels
+  launcher; Home from an app hides it and restores launcher-only display (the focused
+  launcher receives Home itself). Without labels
   (PoC mode) nothing changes.
 
 Host tests print `CONTROL_READY_EPOCH PASS`, `MANAGED_LABEL_DENY PASS` and
