@@ -105,6 +105,19 @@ pub(crate) mod flip_tests {
     }
 
     #[test]
+    fn events_are_bounded() {
+        let shared = super::SharedState::new();
+        let mut last_len = 0;
+        for i in 0..10_000 {
+            shared.record(format!("e{i}"));
+            let len = shared.events_len();
+            assert!(len <= super::EVENTS_CAP && len != last_len);
+            last_len = len;
+        }
+        assert_eq!(shared.events().last().unwrap(), "e9999");
+    }
+
+    #[test]
     fn format_focus_matches_grammar() {
         let mut out = String::new();
         format_focus(&mut out, "launcher", "app", "my app=1", "focus_foreground");
@@ -220,6 +233,17 @@ fn libc_getuid() -> u32 {
     }
 }
 
+/// Upper bound of the event lists; they are a recent history, not a journal.
+const EVENTS_CAP: usize = 4096;
+
+/// Push, dropping the oldest half first when the list is full.
+fn push_event(events: &mut Vec<String>, event: String) {
+    if events.len() >= EVENTS_CAP {
+        events.drain(..EVENTS_CAP / 2);
+    }
+    events.push(event);
+}
+
 #[derive(Clone)]
 pub struct SharedState {
     pub events: Arc<std::sync::Mutex<Vec<String>>>,
@@ -239,7 +263,7 @@ impl SharedState {
     }
 
     pub fn record(&self, event: impl Into<String>) {
-        self.events.lock().unwrap().push(event.into());
+        push_event(&mut self.events.lock().unwrap(), event.into());
     }
 
     pub fn events(&self) -> Vec<String> {
@@ -265,6 +289,8 @@ pub struct AlboxState {
     /// Debug-only frame-pacing aggregates; inert unless `/run/albox-debug/compositor.log` exists.
     pub pacing: crate::pacing::Pacing,
     pub events: Vec<String>,
+    /// When the screen has to be rendered again.
+    pub gate: crate::render_gate::RenderGate,
     pub mapped: Vec<WlSurface>,
     pub sample_pixel: Option<[u8; 4]>,
     pub launcher_sample_pixel: Option<[u8; 4]>,
@@ -336,6 +362,7 @@ impl AlboxState {
             shared,
             pacing: crate::pacing::Pacing::default(),
             events: Vec::new(),
+            gate: Default::default(),
             mapped: Vec::new(),
             sample_pixel: None,
             launcher_sample_pixel: None,
@@ -404,6 +431,10 @@ impl AlboxState {
         Ok(())
     }
 
+    pub(crate) fn record_event(&mut self, event: &str) {
+        push_event(&mut self.events, event.into());
+    }
+
     pub fn client_state(&self) -> crate::protocols::ClientState {
         crate::protocols::ClientState {
             disconnects: self.disconnects.clone(),
@@ -431,7 +462,7 @@ impl AlboxState {
         for id in ids {
             self.client_labels.remove(&id);
             if self.foreground.as_ref().is_some_and(|(surface, _, _)| {
-                surface.client().is_none_or(|client| client.id() == id)
+                surface.client().map_or(true, |client| client.id() == id)
             }) {
                 self.select_launcher();
             }
@@ -570,7 +601,7 @@ impl AlboxState {
         if self
             .foreground
             .as_ref()
-            .is_none_or(|(selected, _, _)| *selected != surface)
+            .map_or(true, |(selected, _, _)| *selected != surface)
         {
             self.app_flip.cancel();
             self.activation_epoch = self.activation_epoch.wrapping_add(1);
@@ -691,7 +722,7 @@ impl AlboxState {
         } else {
             self.launcher_focus_serial = Some(serial);
             self.shared.record("launcher_focus");
-            self.events.push("launcher_focus".into());
+            self.record_event("launcher_focus");
         }
     }
 
@@ -806,7 +837,7 @@ impl AlboxState {
             sent += crate::protocols::send_frames_surface_tree(&surface, time);
         }
         if sent > 0 {
-            self.events.push("frame".into());
+            self.record_event("frame");
             self.shared.record("frame");
         }
         sent
@@ -819,7 +850,7 @@ impl AlboxState {
         }
         if sent > 0 {
             self.frame_time = time;
-            self.events.push("frame".into());
+            self.record_event("frame");
             self.shared.record("frame");
         }
         sent

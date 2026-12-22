@@ -1,22 +1,24 @@
 use std::cell::RefCell;
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use albox_compositor_core::{AlboxState, SharedState};
+use albox_compositor_core::{AlboxState, RenderGate, SharedState};
 use smithay::backend::drm::{DrmDeviceNotifier, DrmEvent};
 use smithay::backend::input::{InputEvent, KeyboardKeyEvent};
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::session::libseat::{LibSeatSession, LibSeatSessionNotifier};
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{self as smithay_udev, UdevBackend};
-use smithay::reexports::calloop::{EventLoop, LoopHandle};
+use smithay::reexports::calloop::generic::Generic;
+use smithay::reexports::calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use smithay::reexports::input as libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::Display;
 
-use super::drm::DrmBoard;
+use super::drm::{BoardTarget, DrmBoard};
 use crate::control::Control;
 use crate::launcher::{arm_recovery, Config, Supervisor, SOCKET_NAME, TERMINATE};
 
@@ -93,6 +95,7 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
         active: sessions.session.is_active(),
         start: Instant::now(),
         card: card.clone(),
+        remote_keys: 0,
         remote_keys_reported: false,
         input_devices: 0,
         handle: handle.clone(),
@@ -186,7 +189,11 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
                         "BOARD_REMOTE_KEY code={code} state={key_state:?} focused={focused}"
                     );
                     state.albox.shared.record(format!("remote_key:{code}"));
+                    state.remote_keys += 1;
                 }
+                // The key may have changed the scene (HOME): send and draw now.
+                state.flush_clients();
+                state.try_render();
             }
             InputEvent::DeviceAdded { device } => on_device_added(state, device),
             InputEvent::DeviceRemoved { device } => on_device_removed(state, device),
@@ -200,8 +207,9 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
         .insert_source(udev, |event, _, state| match event {
             smithay_udev::UdevEvent::Changed { .. } => {
                 if let Some(drm) = state.drm.as_mut() {
-                    if let Err(error) = drm.reprobe() {
-                        eprintln!("BOARD_DRM_HOTPLUG_ERROR {error}");
+                    match drm.reprobe() {
+                        Ok(()) => state.albox.gate.mark_dirty(),
+                        Err(error) => eprintln!("BOARD_DRM_HOTPLUG_ERROR {error}"),
                     }
                 }
             }
@@ -231,6 +239,31 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
             .map_err(|e| format!("wayland source: {e}"))?;
     }
 
+    // Serve clients as soon as they write, so a commit does not wait for a tick.
+    let display_fd = state
+        .display
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|e| format!("display fd: {e}"))?;
+    event_loop
+        .handle()
+        .insert_source(
+            Generic::new(display_fd, Interest::READ, Mode::Level),
+            |_, _, state| {
+                let served = state.service_clients();
+                state.try_render();
+                match served {
+                    Err(error) if error.kind() != std::io::ErrorKind::Interrupted => {
+                        eprintln!("BOARD_WAYLAND_DISPATCH_ERROR {error}");
+                        // The tick keeps dispatching.
+                        Ok(PostAction::Remove)
+                    }
+                    _ => Ok(PostAction::Continue),
+                }
+            },
+        )
+        .map_err(|e| format!("display source: {e}"))?;
+
     event_loop
         .handle()
         .insert_source(
@@ -239,29 +272,12 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
                 if let Some(control) = state.control.as_mut() {
                     control.pump(&mut state.display.handle(), &mut state.albox);
                 }
-                let _ = state.display.dispatch_clients(&mut state.albox);
-                let _ = state.display.flush_clients();
-                if state.albox.pacing.debug_on() {
-                    state.albox.pacing.on_flush(std::time::Instant::now());
-                }
-                state.albox.drain_disconnects();
+                let _ = state.service_clients();
                 state
                     .launcher
                     .tick(&mut state.display.handle(), &mut state.albox);
-                if state.active {
-                    if let Some(drm) = state.drm.as_mut() {
-                        if let Err(error) = drm.render_and_queue(&mut state.albox) {
-                            eprintln!("BOARD_DRM_RENDER_ERROR {error}");
-                        }
-                    }
-                }
-                let keys = state
-                    .albox
-                    .shared
-                    .events()
-                    .iter()
-                    .filter(|event| event.starts_with("remote_key:"))
-                    .count();
+                state.albox.gate.on_tick();
+                state.try_render();
                 // Idle ticks reach this too: the flag refresh is cheap and clone-free.
                 let events_len = if state.albox.pacing.debug_on() {
                     state.albox.shared.events_len()
@@ -272,9 +288,10 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
                     .albox
                     .pacing
                     .tick(std::time::Instant::now(), events_len);
-                if keys >= 6 && !state.remote_keys_reported {
+                state.send_due_callbacks();
+                if state.remote_keys >= 6 && !state.remote_keys_reported {
                     state.remote_keys_reported = true;
-                    println!("BOARD_REMOTE_KEYS_OBSERVED count={keys}");
+                    println!("BOARD_REMOTE_KEYS_OBSERVED count={}", state.remote_keys);
                 }
                 smithay::reexports::calloop::timer::TimeoutAction::ToDuration(
                     Duration::from_millis(16),
@@ -346,8 +363,11 @@ fn register_drm_notifier(
                         }
                         if let Err(error) = drm.complete_flip(&mut state.albox) {
                             eprintln!("BOARD_DRM_FLIP_ERROR {error}");
+                            let dh = state.display.handle();
+                            state.albox.gate.frame_lost(&mut BoardTarget { drm, dh });
                         }
                     }
+                    state.try_render();
                 }
                 DrmEvent::Error(error) => eprintln!("BOARD_DRM_EVENT_ERROR {error}"),
             }
@@ -364,6 +384,8 @@ struct BoardState {
     active: bool,
     start: Instant,
     card: PathBuf,
+    /// `remote_key:` events recorded so far.
+    remote_keys: usize,
     remote_keys_reported: bool,
     input_devices: usize,
     handle: LoopHandle<'static, BoardState>,
@@ -384,6 +406,52 @@ impl Drop for BoardState {
 }
 
 impl BoardState {
+    fn flush_clients(&mut self) {
+        let _ = self.display.flush_clients();
+        if self.albox.pacing.debug_on() {
+            self.albox.pacing.on_flush(std::time::Instant::now());
+        }
+    }
+
+    /// Read client requests and answer them; runs whether or not the seat is active.
+    fn service_clients(&mut self) -> std::io::Result<usize> {
+        let dispatched = self.display.dispatch_clients(&mut self.albox);
+        self.albox.drain_disconnects();
+        self.flush_clients();
+        dispatched
+    }
+
+    fn try_render(&mut self) {
+        let Some(drm) = self.drm.as_mut() else {
+            return;
+        };
+        let dh = self.display.handle();
+        let mut target = BoardTarget { drm, dh };
+        if let Err(error) = RenderGate::try_render(&mut self.albox, &mut target, self.active) {
+            eprintln!("BOARD_DRM_RENDER_ERROR {error}");
+        }
+    }
+
+    /// Answer a commit that changed no pixels, at most once per tick.
+    fn send_due_callbacks(&mut self) {
+        let Some(drm) = self.drm.as_ref() else {
+            return;
+        };
+        if !self.active || !self.albox.gate.callbacks_due || drm.flip_pending() {
+            return;
+        }
+        let time = drm.elapsed_millis();
+        if self.albox.present_frame(time) > 0 {
+            self.flush_clients();
+            if self.albox.pacing.debug_on() {
+                self.albox
+                    .pacing
+                    .on_callbacks_flushed(std::time::Instant::now());
+            }
+        }
+        self.albox.gate.callbacks_due = false;
+    }
+
     fn on_session_pause(&mut self) {
         self.active = false;
         self.albox.clear_keyboard_focus();
@@ -412,7 +480,7 @@ impl BoardState {
         let fd = session
             .open(card, OFlags::RDWR | OFlags::CLOEXEC)
             .map_err(|e| format!("reopen {}: {e}", card.display()))?;
-        let dh = self.display.handle();
+        let mut dh = self.display.handle();
         let (mut drm, notifier) = DrmBoard::new(card, fd, &mut self.albox, &dh, self.flip_id)?;
         self.albox
             .configure_output(drm.mode_size(), drm.mode_refresh());
@@ -424,10 +492,13 @@ impl BoardState {
             drm.next_flip_id()
         );
         self.flip_id = drm.next_flip_id();
-        if let Err(error) = drm.force_repaint(&mut self.albox) {
+        if let Err(error) = drm.force_repaint(&mut self.albox, &mut dh) {
             eprintln!("BOARD_DRM_RESTORE_REPAINT_ERROR {error}");
+            let target = &mut BoardTarget { drm: &mut drm, dh };
+            self.albox.gate.frame_lost(target);
         }
         self.drm = Some(drm);
+        self.albox.gate.mark_dirty();
         self.drm_generation += 1;
         let generation = self.drm_generation;
         register_drm_notifier(&self.handle, notifier, generation)?;

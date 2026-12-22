@@ -2,7 +2,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use albox_compositor_core::AlboxState;
+use albox_compositor_core::{AlboxState, RenderOutcome, RenderTarget};
 use smithay::backend::allocator::format::get_opaque;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
 use smithay::backend::allocator::{Format, Fourcc};
@@ -53,6 +53,8 @@ pub struct DrmBoard {
     flip_id: u64,
     pending_flip: Option<u64>,
     pending_kind: Option<&'static str>,
+    /// Frame callbacks sent for the pending flip, for its completion line.
+    pending_callbacks: usize,
     size: (u32, u32),
     error_layer: ErrorLayer,
 }
@@ -325,6 +327,7 @@ impl DrmBoard {
             flip_id,
             pending_flip: None,
             pending_kind: None,
+            pending_callbacks: 0,
             size,
             error_layer: ErrorLayer::default(),
         };
@@ -361,9 +364,17 @@ impl DrmBoard {
         crtc == self.crtc && self.pending_flip.is_some()
     }
 
-    pub fn force_repaint(&mut self, state: &mut AlboxState) -> Result<bool, String> {
+    pub fn flip_pending(&self) -> bool {
+        self.pending_flip.is_some()
+    }
+
+    pub fn force_repaint(
+        &mut self,
+        state: &mut AlboxState,
+        dh: &mut DisplayHandle,
+    ) -> Result<RenderOutcome, String> {
         self.output.reset_buffers();
-        self.render_and_queue(state)
+        self.render_and_queue(state, dh)
     }
 
     pub fn reprobe(&mut self) -> Result<(), String> {
@@ -374,7 +385,19 @@ impl DrmBoard {
         Ok(())
     }
 
-    pub fn render_and_queue(&mut self, state: &mut AlboxState) -> Result<bool, String> {
+    /// Render the scene and queue a flip. Frame callbacks are sent as soon as
+    /// the frame is rendered, so clients draw while the GPU finishes.
+    pub fn render_and_queue(
+        &mut self,
+        state: &mut AlboxState,
+        dh: &mut DisplayHandle,
+    ) -> Result<RenderOutcome, String> {
+        if self.pending_flip.is_some() {
+            return Ok(RenderOutcome::Empty);
+        }
+        if state.pacing.debug_on() {
+            state.pacing.on_render_start(Instant::now());
+        }
         let surfaces = state.mapped_surfaces();
         let size = (self.size.0 as i32, self.size.1 as i32);
         let error = self.error_layer.elements(&mut self.renderer, state, size);
@@ -392,11 +415,13 @@ impl DrmBoard {
                     1.0,
                     Kind::Unspecified,
                 );
-            println!(
-                "BOARD_DRM_RENDER_ELEMENTS surface={:?} elements={}",
-                surface,
-                rendered.len()
-            );
+            if state.pacing.debug_on() {
+                println!(
+                    "BOARD_DRM_RENDER_ELEMENTS surface={:?} elements={}",
+                    surface,
+                    rendered.len()
+                );
+            }
             if !rendered.is_empty()
                 && selected
                     .as_ref()
@@ -415,9 +440,6 @@ impl DrmBoard {
         };
         // Counts the prints above for the debug tick statistics; no-op unless debug is on.
         state.pacing.add_stdout_lines(surfaces.len() as u64);
-        if self.pending_flip.is_some() {
-            return Ok(false);
-        }
         let frame = self
             .output
             .render_frame(
@@ -429,16 +451,27 @@ impl DrmBoard {
             .map_err(|e| format!("render_frame: {e}"))?;
         state.pacing.on_render(frame.is_empty);
         if frame.is_empty {
-            return Ok(false);
+            return Ok(RenderOutcome::Empty);
+        }
+        let time = self.elapsed_millis();
+        let callbacks = state.present_frame(time);
+        // A client that cannot be written to is dropped by the next dispatch.
+        let _ = dh.flush_clients();
+        if callbacks > 0 && state.pacing.debug_on() {
+            state.pacing.on_callbacks_flushed(Instant::now());
         }
         if frame.needs_sync() {
             if let smithay::backend::drm::compositor::PrimaryPlaneElement::Swapchain(swapchain) =
                 &frame.primary_element
             {
+                let started = Instant::now();
                 swapchain
                     .sync
                     .wait()
                     .map_err(|e| format!("swapchain sync: {e}"))?;
+                if state.pacing.debug_on() {
+                    state.pacing.on_sync(started.elapsed());
+                }
             }
         }
         drop(frame);
@@ -455,12 +488,13 @@ impl DrmBoard {
         }
         self.pending_flip = Some(id);
         self.pending_kind = Some(kind);
+        self.pending_callbacks = callbacks;
         println!(
             "BOARD_DRM_FLIP_QUEUED id={id} kind={kind} elements={} connector={}",
             elements.len(),
             self.connector_name
         );
-        Ok(false)
+        Ok(RenderOutcome::Queued)
     }
 
     pub fn complete_flip(&mut self, state: &mut AlboxState) -> Result<bool, String> {
@@ -478,8 +512,7 @@ impl DrmBoard {
                 state.complete_app_flip(id, true);
                 self.pending_flip = None;
                 let kind = self.pending_kind.take().unwrap_or("UNKNOWN");
-                let time = self.elapsed_millis();
-                let callbacks = state.present_frame(time);
+                let callbacks = self.pending_callbacks;
                 println!("BOARD_DRM_FLIP_COMPLETE id={id} kind={kind} callbacks={callbacks}");
                 if state.pacing.debug_on() {
                     state.pacing.add_stdout_lines(1);
@@ -490,7 +523,12 @@ impl DrmBoard {
                 }
                 Ok(true)
             }
-            Ok(None) => Ok(false),
+            Ok(None) => {
+                self.pending_flip = None;
+                self.pending_kind = None;
+                state.complete_app_flip(0, false);
+                Err("flip completed without a pending frame".into())
+            }
             Err(error) => {
                 self.pending_flip = None;
                 self.pending_kind = None;
@@ -512,7 +550,7 @@ impl DrmBoard {
         self.flip_id
     }
 
-    fn elapsed_millis(&self) -> u32 {
+    pub fn elapsed_millis(&self) -> u32 {
         self.start.elapsed().as_millis() as u32
     }
 
@@ -523,6 +561,26 @@ impl DrmBoard {
             self.connector_name,
             self.card.display()
         );
+    }
+}
+
+/// The board as the render gate sees it.
+pub struct BoardTarget<'a> {
+    pub drm: &'a mut DrmBoard,
+    pub dh: DisplayHandle,
+}
+
+impl RenderTarget for BoardTarget<'_> {
+    fn flip_pending(&self) -> bool {
+        self.drm.flip_pending()
+    }
+
+    fn render(&mut self, state: &mut AlboxState) -> Result<RenderOutcome, String> {
+        self.drm.render_and_queue(state, &mut self.dh)
+    }
+
+    fn reset_buffers(&mut self) {
+        self.drm.output.reset_buffers();
     }
 }
 

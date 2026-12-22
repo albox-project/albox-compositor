@@ -2,6 +2,7 @@ pub mod error_screen;
 pub mod input;
 pub mod pacing;
 pub mod protocols;
+pub mod render_gate;
 pub mod shell;
 pub mod state;
 
@@ -11,6 +12,7 @@ pub use input::{
     EVDEV_MENU, EVDEV_RIGHT, EVDEV_UP,
 };
 pub use protocols::{send_frames_surface_tree, ClientState};
+pub use render_gate::{RenderGate, RenderOutcome, RenderTarget};
 pub use shell::{CompositorShell, LauncherIdentity};
 pub use state::{AlboxState, RuntimeDir, SharedState};
 

@@ -42,7 +42,7 @@ impl BufferHandler for AlboxState {
         &mut self,
         _buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
     ) {
-        self.events.push("buffer_destroyed".into());
+        self.record_event("buffer_destroyed");
     }
 }
 
@@ -56,6 +56,7 @@ impl CompositorHandler for AlboxState {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        self.gate.mark_dirty();
         let mapped = smithay::wayland::compositor::with_states(surface, |states| {
             states
                 .cached_state
@@ -102,7 +103,7 @@ impl CompositorHandler for AlboxState {
         let pixel = crate::state::sample_surface_pixel(surface);
         self.sample_pixel = pixel;
         self.record_launcher_sample(surface, pixel);
-        smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
+        // Read the buffer type before the handler below takes the buffer.
         if self.pacing.debug_on() {
             let dmabuf = smithay::wayland::compositor::with_states(surface, |states| {
                 let mut attributes = states.cached_state.get::<SurfaceAttributes>();
@@ -120,7 +121,8 @@ impl CompositorHandler for AlboxState {
                 self.pacing.on_commit(std::time::Instant::now(), dmabuf);
             }
         }
-        self.events.push("commit".into());
+        smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
+        self.record_event("commit");
     }
 }
 
@@ -136,7 +138,7 @@ impl XdgShellHandler for AlboxState {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        self.events.push("new_toplevel".into());
+        self.record_event("new_toplevel");
         let trusted = self.register_toplevel(&surface);
         if trusted {
             self.shared.record("launcher_toplevel");

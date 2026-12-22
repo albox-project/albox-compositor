@@ -92,6 +92,13 @@ pub struct Pacing<S: PacingSink = LogSink> {
     shm: u64,
     pending_key: Option<Instant>,
     pending_commit: Option<Instant>,
+    // Pipeline stages of the burst.
+    callbacks_at: Option<Instant>,
+    queued_at: Option<Instant>,
+    cb_commit: Vec<f64>,
+    commit_render: Vec<f64>,
+    sync: Vec<f64>,
+    queue_flip: Vec<f64>,
     // Tick window counters.
     ticks: u64,
     renders: u64,
@@ -129,6 +136,12 @@ impl<S: PacingSink> Pacing<S> {
             shm: 0,
             pending_key: None,
             pending_commit: None,
+            callbacks_at: None,
+            queued_at: None,
+            cb_commit: Vec::new(),
+            commit_render: Vec::new(),
+            sync: Vec::new(),
+            queue_flip: Vec::new(),
             ticks: 0,
             renders: 0,
             empty: 0,
@@ -169,6 +182,24 @@ impl<S: PacingSink> Pacing<S> {
         self.shm = 0;
         self.pending_key = None;
         self.pending_commit = None;
+        self.callbacks_at = None;
+        self.queued_at = None;
+        self.cb_commit.clear();
+        self.commit_render.clear();
+        self.sync.clear();
+        self.queue_flip.clear();
+    }
+
+    /// Make the debug paths run without a debug log (host tests only).
+    #[doc(hidden)]
+    pub fn force_debug_on(&mut self) {
+        self.debug_on = true;
+    }
+
+    /// `(dmabuf, shm)` commits of the current burst (host tests only).
+    #[doc(hidden)]
+    pub fn buffer_counts(&self) -> (u64, u64) {
+        (self.dmabuf, self.shm)
     }
 
     /// Refresh the cached flag when at least [`FLAG_REFRESH`] has passed.
@@ -219,11 +250,43 @@ impl<S: PacingSink> Pacing<S> {
             return;
         }
         self.pending_commit.get_or_insert(now);
+        if let Some(sent) = self.callbacks_at.take() {
+            push_capped(&mut self.cb_commit, ms(now.saturating_duration_since(sent)));
+        }
         if dmabuf {
             self.dmabuf += 1;
         } else {
             self.shm += 1;
         }
+    }
+
+    /// Frame callbacks were flushed to the clients.
+    pub fn on_callbacks_flushed(&mut self, now: Instant) {
+        if !self.debug_on {
+            return;
+        }
+        self.callbacks_at = Some(now);
+    }
+
+    /// A render is starting.
+    pub fn on_render_start(&mut self, now: Instant) {
+        if !self.debug_on {
+            return;
+        }
+        if let Some(commit) = self.pending_commit {
+            push_capped(
+                &mut self.commit_render,
+                ms(now.saturating_duration_since(commit)),
+            );
+        }
+    }
+
+    /// The wait for the GPU before queueing took `wait`.
+    pub fn on_sync(&mut self, wait: Duration) {
+        if !self.debug_on {
+            return;
+        }
+        push_capped(&mut self.sync, ms(wait));
     }
 
     /// `render_frame` ran (a flip was not pending); `empty` is the frame's emptiness.
@@ -234,6 +297,8 @@ impl<S: PacingSink> Pacing<S> {
         self.renders += 1;
         if empty {
             self.empty += 1;
+            // Nothing will be queued for this commit.
+            self.pending_commit = None;
         }
     }
 
@@ -242,6 +307,7 @@ impl<S: PacingSink> Pacing<S> {
         if !self.debug_on {
             return;
         }
+        self.queued_at = Some(now);
         if let Some(commit) = self.pending_commit.take() {
             let latency = ms(now.saturating_duration_since(commit));
             self.last_qlat = latency;
@@ -281,6 +347,12 @@ impl<S: PacingSink> Pacing<S> {
             push_capped(&mut self.intervals, dt);
         }
         self.last_flip = Some(now);
+        if let Some(queued) = self.queued_at.take() {
+            push_capped(
+                &mut self.queue_flip,
+                ms(now.saturating_duration_since(queued)),
+            );
+        }
         self.flips += 1;
         self.window_flips += 1;
         if self.flip_lines < FLIP_LINE_CAP {
@@ -320,6 +392,24 @@ impl<S: PacingSink> Pacing<S> {
         });
     }
 
+    fn emit_pipeline_stats(&mut self) {
+        let (_, cmed, cmax) = min_median_max(&self.cb_commit);
+        let (_, rmed, rmax) = min_median_max(&self.commit_render);
+        let (_, smed, smax) = min_median_max(&self.sync);
+        let (_, fmed, fmax) = min_median_max(&self.queue_flip);
+        let (commits, flips) = (self.dmabuf + self.shm, self.flips);
+        self.sink.line("COMPOSITOR_PIPELINE_STATS", &mut |out| {
+            let _ = write!(
+                out,
+                " commits={commits} flips={flips} \
+                 cb_commit_median_ms={cmed:.1} cb_commit_max_ms={cmax:.1} \
+                 commit_render_median_ms={rmed:.1} commit_render_max_ms={rmax:.1} \
+                 sync_median_ms={smed:.1} sync_max_ms={smax:.1} \
+                 queue_flip_median_ms={fmed:.1} queue_flip_max_ms={fmax:.1}"
+            );
+        });
+    }
+
     /// One loop tick. `events_len` is a count only (never a clone); pass 0 when
     /// [`Self::debug_on`] is false. Idle ticks come here too.
     pub fn tick(&mut self, now: Instant, events_len: usize) {
@@ -332,6 +422,7 @@ impl<S: PacingSink> Pacing<S> {
             if let Some(last) = self.last_flip {
                 if now.saturating_duration_since(last) >= QUIET_AFTER {
                     self.emit_present_stats();
+                    self.emit_pipeline_stats();
                     self.reset_burst();
                 }
             }
@@ -459,6 +550,44 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_stats_text_is_exact() {
+        let base = Instant::now();
+        let mut pacing = enabled_pacing(base);
+        pacing.on_callbacks_flushed(at(base, 0));
+        pacing.on_commit(at(base, 6), true);
+        pacing.on_render_start(at(base, 9));
+        pacing.on_render(false);
+        pacing.on_sync(Duration::from_millis(2));
+        pacing.on_queue(at(base, 11));
+        pacing.on_flip(at(base, 24), 1, "CLIENT_CONTENT");
+        pacing.tick(at(base, 500), 0);
+        let lines = &pacing.sink().lines;
+        let stats = lines
+            .iter()
+            .position(|l| l.starts_with("COMPOSITOR_PRESENT_STATS"))
+            .expect("present stats");
+        assert_eq!(
+            lines[stats + 1],
+            "COMPOSITOR_PIPELINE_STATS commits=1 flips=1 cb_commit_median_ms=6.0 \
+             cb_commit_max_ms=6.0 commit_render_median_ms=3.0 commit_render_max_ms=3.0 \
+             sync_median_ms=2.0 sync_max_ms=2.0 queue_flip_median_ms=13.0 \
+             queue_flip_max_ms=13.0 t_ms=1"
+        );
+        assert!(line_grammar_ok(&lines[stats + 1]));
+    }
+
+    #[test]
+    fn empty_render_does_not_start_the_next_latency() {
+        let base = Instant::now();
+        let mut pacing = enabled_pacing(base);
+        pacing.on_commit(at(base, 0), false);
+        pacing.on_render(true);
+        pacing.on_commit(at(base, 5_000), false);
+        pacing.on_queue(at(base, 5_003));
+        assert_eq!(pacing.qlat, [3.0]);
+    }
+
+    #[test]
     fn median_of_even_samples_and_latency_extremes() {
         let base = Instant::now();
         let mut pacing = enabled_pacing(base);
@@ -494,7 +623,10 @@ mod tests {
             pacing.on_key(t);
             pacing.on_flush(t);
             pacing.on_commit(t, i % 2 == 0);
+            pacing.on_callbacks_flushed(t);
+            pacing.on_render_start(t);
             pacing.on_render(false);
+            pacing.on_sync(Duration::from_millis(1));
             pacing.on_queue(t);
             pacing.add_stdout_lines(3);
             pacing.on_flip(t, i, "CLIENT_CONTENT");
@@ -508,6 +640,9 @@ mod tests {
         assert!(pacing.pending_key.is_none() && pacing.pending_commit.is_none());
         assert!(pacing.last_flip.is_none(), "no Instant stored");
         assert!(pacing.intervals.is_empty() && pacing.key_lat.is_empty() && pacing.qlat.is_empty());
+        assert!(pacing.callbacks_at.is_none() && pacing.queued_at.is_none());
+        assert!(pacing.cb_commit.is_empty() && pacing.commit_render.is_empty());
+        assert!(pacing.sync.is_empty() && pacing.queue_flip.is_empty());
         assert_eq!(
             (pacing.flips, pacing.dmabuf, pacing.shm, pacing.renders),
             (0, 0, 0, 0)

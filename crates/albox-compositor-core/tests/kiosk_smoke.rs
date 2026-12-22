@@ -4,10 +4,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use albox_compositor_core::{
-    dispatch_evdev_key, AlboxState, ClientState as ServerClientState, RuntimeDir, SharedState,
-    EVDEV_BACK, EVDEV_DOWN, EVDEV_ENTER, EVDEV_HOME, EVDEV_LEFT, EVDEV_MENU, EVDEV_RIGHT, EVDEV_UP,
+    dispatch_evdev_key, AlboxState, ClientState as ServerClientState, RenderGate, RenderOutcome,
+    RenderTarget, RuntimeDir, SharedState, EVDEV_BACK, EVDEV_DOWN, EVDEV_ENTER, EVDEV_HOME,
+    EVDEV_LEFT, EVDEV_MENU, EVDEV_RIGHT, EVDEV_UP,
 };
 use smithay::backend::input::KeyState;
+use smithay::output::Mode;
 use smithay::reexports::wayland_server::{Display, ListeningSocket, Resource};
 use wayland_client::protocol::wl_callback::WlCallback;
 use wayland_client::protocol::wl_compositor::WlCompositor;
@@ -16,6 +18,8 @@ use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_shm::WlShm;
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
+use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 use wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface;
 use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
@@ -40,6 +44,7 @@ struct ClientData {
     observed: Arc<Mutex<Observed>>,
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
+    subcompositor: Option<WlSubcompositor>,
     wm_base: Option<XdgWmBase>,
     seat: Option<WlSeat>,
     keyboard: Option<WlKeyboard>,
@@ -64,6 +69,7 @@ impl Dispatch<WlRegistry, ()> for ClientData {
                 "wl_compositor" => {
                     state.compositor = Some(registry.bind(name, version.min(6), qh, ()))
                 }
+                "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, version.min(2), qh, ())),
                 "xdg_wm_base" => state.wm_base = Some(registry.bind(name, version.min(3), qh, ())),
                 "wl_seat" => state.seat = Some(registry.bind(name, version.min(7), qh, ())),
@@ -90,6 +96,8 @@ macro_rules! noop_dispatch {
 }
 
 noop_dispatch!(WlCompositor);
+noop_dispatch!(WlSubcompositor);
+noop_dispatch!(WlSubsurface);
 noop_dispatch!(WlShm);
 noop_dispatch!(WlShmPool);
 noop_dispatch!(wayland_client::protocol::wl_buffer::WlBuffer);
@@ -658,16 +666,9 @@ fn kiosk_keyboard_focus_trust_and_restart() {
             "EVDEV_MENU (139) must not resolve to XF86MenuKB (0x1008ff65)"
         );
 
-        let base = xkb::Keymap::new_from_names(
-            &ctx,
-            "",
-            "",
-            "",
-            "",
-            None,
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )
-        .expect("compile unpatched base keymap");
+        let base =
+            xkb::Keymap::new_from_names(&ctx, "", "", "", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
+                .expect("compile unpatched base keymap");
         let base_state = xkb::State::new(&base);
         for code in [
             EVDEV_UP,
@@ -1372,4 +1373,189 @@ fn recovery_chord_parse() {
     }
     assert!(Chord::parse("key116").is_ok());
     assert!(Chord::parse("Ctrl+Alt+Shift+Backspace").is_ok());
+}
+
+/// A target that is always free and always queues; counts its renders.
+#[derive(Default)]
+struct Renders(usize);
+
+impl RenderTarget for Renders {
+    fn flip_pending(&self) -> bool {
+        false
+    }
+    fn render(&mut self, _state: &mut AlboxState) -> Result<RenderOutcome, String> {
+        self.0 += 1;
+        Ok(RenderOutcome::Queued)
+    }
+    fn reset_buffers(&mut self) {}
+}
+
+/// Renders caused by two back-to-back wakes of the gate.
+fn renders_now(state: &mut AlboxState) -> usize {
+    let mut target = Renders::default();
+    for _ in 0..2 {
+        RenderGate::try_render(state, &mut target, true).unwrap();
+    }
+    target.0
+}
+
+#[test]
+fn commit_counts_buffer_type_and_marks_dirty() {
+    let mut h = Harness::new("albox-commit-count");
+    h.state.pacing.force_debug_on();
+    h.trust_next(true);
+    let mut launcher = SurfaceClient::connect(&mut h);
+    launcher.init_surfaces(&mut h, "launcher");
+    assert!(launcher.wait_for(&mut h, |o| o.configured && o.frame_done));
+    assert_eq!(h.state.pacing.buffer_counts(), (0, 1));
+    assert!(h.state.gate.is_dirty());
+}
+
+#[test]
+fn commit_on_a_clean_gate_renders_once() {
+    let mut h = Harness::new("albox-commit-renders");
+    h.trust_next(true);
+    let mut launcher = SurfaceClient::connect(&mut h);
+    launcher.init_surfaces(&mut h, "launcher");
+    assert!(launcher.wait_for(&mut h, |o| o.configured && o.frame_done));
+    assert_eq!(renders_now(&mut h.state), 1);
+    assert_eq!(renders_now(&mut h.state), 0, "drained");
+
+    // Same surface, size and scene: only the commit can ask for this render.
+    launcher.commit_buffer(64, 64);
+    for _ in 0..12 {
+        launcher.dispatch(&mut h);
+    }
+    assert_eq!(renders_now(&mut h.state), 1);
+}
+
+#[test]
+fn error_and_output_size_changes_render_with_nothing_mapped() {
+    let mut h = Harness::new("albox-scene-empty");
+    assert_eq!(renders_now(&mut h.state), 1);
+    assert_eq!(renders_now(&mut h.state), 0, "drained");
+
+    h.state.show_error("boom");
+    assert_eq!(renders_now(&mut h.state), 1, "show_error");
+
+    let mode = Mode {
+        size: (320, 240).into(),
+        refresh: 60_000,
+    };
+    h.state
+        .output
+        .change_current_state(Some(mode), None, None, None);
+    assert_eq!(renders_now(&mut h.state), 1, "output size");
+}
+
+/// Without kiosk mode a disconnected client's surface stays in `mapped`.
+#[test]
+fn non_kiosk_client_disconnect_renders() {
+    let mut h = Harness::new("albox-scene-dead");
+    let mut client = SurfaceClient::connect(&mut h);
+    client.init_surfaces(&mut h, "app");
+    assert!(client.wait_for(&mut h, |o| o.configured && o.frame_done));
+    assert_eq!(renders_now(&mut h.state), 1);
+    assert_eq!(renders_now(&mut h.state), 0, "drained");
+
+    drop(client);
+    h.pump(20);
+    assert_eq!(h.state.mapped.len(), 1, "dead surface is still listed");
+    assert_eq!(renders_now(&mut h.state), 1);
+}
+
+#[test]
+fn scene_change_marks_dirty() {
+    let mut h = Harness::new("albox-scene-change");
+    h.trust_next(true);
+    let mut launcher = SurfaceClient::connect(&mut h);
+    launcher.init_surfaces(&mut h, "launcher");
+    h.label_next("one");
+    let mut app = SurfaceClient::connect(&mut h);
+    app.init_surfaces(&mut h, "app");
+    for _ in 0..20 {
+        launcher.dispatch(&mut h);
+        app.dispatch(&mut h);
+    }
+    assert_eq!(renders_now(&mut h.state), 1);
+    assert_eq!(renders_now(&mut h.state), 0, "idle");
+
+    h.state.show_error("boom");
+    assert_eq!(renders_now(&mut h.state), 1, "show_error");
+    h.state.clear_error();
+    assert_eq!(renders_now(&mut h.state), 1, "clear_error");
+    h.state.activate_app("one").unwrap();
+    assert_eq!(renders_now(&mut h.state), 1, "activate_app");
+    h.state.select_launcher();
+    assert_eq!(renders_now(&mut h.state), 1, "select_launcher");
+    h.state.activate_app("one").unwrap();
+    assert_eq!(renders_now(&mut h.state), 1);
+
+    app.unmap();
+    for _ in 0..12 {
+        app.dispatch(&mut h);
+    }
+    assert_eq!(renders_now(&mut h.state), 1, "unmap");
+
+    drop(launcher);
+    h.pump(20);
+    assert!(h.state.mapped_surfaces().is_empty());
+    assert_eq!(renders_now(&mut h.state), 1, "client disconnect");
+}
+
+/// The launcher with a mapped desync subsurface, the gate drained.
+fn launcher_with_subsurface(
+    h: &mut Harness,
+) -> (
+    SurfaceClient,
+    wayland_client::protocol::wl_surface::WlSurface,
+    WlSubsurface,
+) {
+    h.trust_next(true);
+    let mut launcher = SurfaceClient::connect(h);
+    launcher.init_surfaces(h, "launcher");
+    let parent = launcher.surface.clone().unwrap();
+    let qh = launcher.queue.handle();
+    let compositor = launcher.data.compositor.clone().unwrap();
+    let child = compositor.create_surface(&qh, ());
+    let subsurface = launcher
+        .data
+        .subcompositor
+        .clone()
+        .expect("wl_subcompositor")
+        .get_subsurface(&child, &parent, &qh, ());
+    subsurface.set_desync();
+    // Map the child with its own buffer, then apply it on the parent.
+    launcher.surface = Some(child.clone());
+    launcher.commit_buffer(16, 16);
+    launcher.surface = Some(parent);
+    launcher.commit_buffer(64, 64);
+    for _ in 0..20 {
+        launcher.dispatch(h);
+    }
+    assert_eq!(h.state.mapped.len(), 2, "parent and child mapped");
+    assert_eq!(renders_now(&mut h.state), 1);
+    (launcher, child, subsurface)
+}
+
+#[test]
+fn destroyed_subsurface_role_renders_without_a_parent_commit() {
+    let mut h = Harness::new("albox-subsurface-role");
+    let (mut launcher, _child, subsurface) = launcher_with_subsurface(&mut h);
+    subsurface.destroy();
+    for _ in 0..12 {
+        launcher.dispatch(&mut h);
+    }
+    assert_eq!(renders_now(&mut h.state), 1);
+}
+
+#[test]
+fn destroyed_subsurface_surface_renders_without_a_parent_commit() {
+    let mut h = Harness::new("albox-subsurface-surface");
+    let (mut launcher, child, _subsurface) = launcher_with_subsurface(&mut h);
+    child.destroy();
+    for _ in 0..12 {
+        launcher.dispatch(&mut h);
+    }
+    assert_eq!(renders_now(&mut h.state), 1);
 }
