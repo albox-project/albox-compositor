@@ -74,7 +74,7 @@ impl<T> AppFlipTracker<T> {
 pub(crate) mod flip_tests {
     use super::{format_focus, AppFlipTracker};
 
-    /// True when `line` matches `^[A-Z0-9_]+( [a-z_]+=[^ ]+)* t_ms=[0-9]+$`.
+    /// True when `line` matches `^[A-Z0-9_]+( [a-z0-9_]+=[^ ]+)* t_ms=[0-9]+$`.
     pub(crate) fn line_grammar_ok(line: &str) -> bool {
         let mut parts = line.split(' ');
         let Some(tag) = parts.next() else {
@@ -97,7 +97,8 @@ pub(crate) mod flip_tests {
         t_ok && fields.iter().all(|f| {
             f.split_once('=').is_some_and(|(k, v)| {
                 !k.is_empty()
-                    && k.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                    && k.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
                     && !v.is_empty()
             })
         })
@@ -244,6 +245,11 @@ impl SharedState {
     pub fn events(&self) -> Vec<String> {
         self.events.lock().unwrap().clone()
     }
+
+    /// Number of recorded events, without cloning them.
+    pub fn events_len(&self) -> usize {
+        self.events.lock().unwrap().len()
+    }
 }
 
 pub struct AlboxState {
@@ -256,6 +262,8 @@ pub struct AlboxState {
     pub seat: AlboxSeat,
     pub shell: CompositorShell,
     pub shared: SharedState,
+    /// Debug-only frame-pacing aggregates; inert unless `/run/albox-debug/compositor.log` exists.
+    pub pacing: crate::pacing::Pacing,
     pub events: Vec<String>,
     pub mapped: Vec<WlSurface>,
     pub sample_pixel: Option<[u8; 4]>,
@@ -326,6 +334,7 @@ impl AlboxState {
             seat,
             shell: CompositorShell::new(),
             shared,
+            pacing: crate::pacing::Pacing::default(),
             events: Vec::new(),
             mapped: Vec::new(),
             sample_pixel: None,
@@ -817,6 +826,7 @@ impl AlboxState {
     }
 
     pub fn configure_output(&mut self, size: (u32, u32), refresh: u32) {
+        self.pacing.set_refresh_millihz(refresh);
         let mode = Mode {
             size: (size.0 as i32, size.1 as i32).into(),
             refresh: refresh as i32,

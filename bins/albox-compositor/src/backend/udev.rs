@@ -171,6 +171,9 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
                     );
                     return;
                 }
+                if state.albox.pacing.debug_on() {
+                    state.albox.pacing.on_key(std::time::Instant::now());
+                }
                 let time = state.start.elapsed().as_millis() as u32;
                 let focused = state.albox.keyboard_focus_is_launcher();
                 let routed = crate::launcher::dispatch_key(&mut state.albox, code, key_state, time);
@@ -238,6 +241,9 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
                 }
                 let _ = state.display.dispatch_clients(&mut state.albox);
                 let _ = state.display.flush_clients();
+                if state.albox.pacing.debug_on() {
+                    state.albox.pacing.on_flush(std::time::Instant::now());
+                }
                 state.albox.drain_disconnects();
                 state
                     .launcher
@@ -256,6 +262,16 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
                     .iter()
                     .filter(|event| event.starts_with("remote_key:"))
                     .count();
+                // Idle ticks reach this too: the flag refresh is cheap and clone-free.
+                let events_len = if state.albox.pacing.debug_on() {
+                    state.albox.shared.events_len()
+                } else {
+                    0
+                };
+                state
+                    .albox
+                    .pacing
+                    .tick(std::time::Instant::now(), events_len);
                 if keys >= 6 && !state.remote_keys_reported {
                     state.remote_keys_reported = true;
                     println!("BOARD_REMOTE_KEYS_OBSERVED count={keys}");

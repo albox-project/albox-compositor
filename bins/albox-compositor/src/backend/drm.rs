@@ -413,6 +413,8 @@ impl DrmBoard {
         } else {
             "CLIENT_CONTENT"
         };
+        // Counts the prints above for the debug tick statistics; no-op unless debug is on.
+        state.pacing.add_stdout_lines(surfaces.len() as u64);
         if self.pending_flip.is_some() {
             return Ok(false);
         }
@@ -425,6 +427,7 @@ impl DrmBoard {
                 FrameFlags::DEFAULT,
             )
             .map_err(|e| format!("render_frame: {e}"))?;
+        state.pacing.on_render(frame.is_empty);
         if frame.is_empty {
             return Ok(false);
         }
@@ -446,6 +449,10 @@ impl DrmBoard {
             return Err(format!("queue_frame id={id}: {error}"));
         }
         state.queue_app_flip(id, !error_shown && app_rendered, true);
+        if state.pacing.debug_on() {
+            state.pacing.on_queue(Instant::now());
+            state.pacing.add_stdout_lines(1);
+        }
         self.pending_flip = Some(id);
         self.pending_kind = Some(kind);
         println!(
@@ -474,6 +481,10 @@ impl DrmBoard {
                 let time = self.elapsed_millis();
                 let callbacks = state.present_frame(time);
                 println!("BOARD_DRM_FLIP_COMPLETE id={id} kind={kind} callbacks={callbacks}");
+                if state.pacing.debug_on() {
+                    state.pacing.add_stdout_lines(1);
+                    state.pacing.on_flip(Instant::now(), id, kind);
+                }
                 if kind == "CLIENT_CONTENT" {
                     state.shared.record(format!("client_content_flip:{id}"));
                 }

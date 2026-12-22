@@ -103,6 +103,23 @@ impl CompositorHandler for AlboxState {
         self.sample_pixel = pixel;
         self.record_launcher_sample(surface, pixel);
         smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
+        if self.pacing.debug_on() {
+            let dmabuf = smithay::wayland::compositor::with_states(surface, |states| {
+                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+                match attributes.current().buffer.as_ref() {
+                    Some(smithay::wayland::compositor::BufferAssignment::NewBuffer(buffer)) => {
+                        Some(matches!(
+                            smithay::backend::renderer::buffer_type(buffer),
+                            Some(smithay::backend::renderer::BufferType::Dma)
+                        ))
+                    }
+                    _ => None,
+                }
+            });
+            if let Some(dmabuf) = dmabuf {
+                self.pacing.on_commit(std::time::Instant::now(), dmabuf);
+            }
+        }
         self.events.push("commit".into());
     }
 }

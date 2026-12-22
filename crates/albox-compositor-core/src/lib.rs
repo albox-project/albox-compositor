@@ -1,5 +1,6 @@
 pub mod error_screen;
 pub mod input;
+pub mod pacing;
 pub mod protocols;
 pub mod shell;
 pub mod state;
