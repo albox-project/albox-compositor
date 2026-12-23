@@ -530,6 +530,20 @@ impl AlboxState {
         self.shell.register_toplevel(toplevel)
     }
 
+    /// A null buffer or the end of the window role takes a surface off the screen.
+    /// Does nothing if it was not mapped, as in the empty first xdg-shell commit.
+    pub(crate) fn unmap_surface(&mut self, surface: &WlSurface) {
+        if !self.mapped.contains(surface) {
+            return;
+        }
+        self.mapped.retain(|existing| existing != surface);
+        if self.surface_is_trusted_launcher(surface) {
+            self.shared.record("launcher_buffer_unmapped");
+            println!("LAUNCHER_BUFFER_UNMAPPED");
+        }
+        self.revoke_surface(surface);
+    }
+
     /// A mapped surface lost its buffer: drop its sample and keyboard focus.
     /// A trusted toplevel stays registered so it can remap; it is rendered
     /// and focused again only once mapped (see `mapped_surfaces`).

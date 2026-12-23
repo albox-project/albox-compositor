@@ -1550,7 +1550,6 @@ fn error_and_output_size_changes_render_with_nothing_mapped() {
     assert_eq!(renders_now(&mut h.state), 1, "output size");
 }
 
-/// Without kiosk mode a disconnected client's surface stays in `mapped`.
 #[test]
 fn non_kiosk_client_disconnect_renders() {
     let mut h = Harness::new("albox-scene-dead");
@@ -1562,7 +1561,10 @@ fn non_kiosk_client_disconnect_renders() {
 
     drop(client);
     h.pump(20);
-    assert_eq!(h.state.mapped.len(), 1, "dead surface is still listed");
+    assert!(
+        h.state.mapped.is_empty(),
+        "the window ended with its client"
+    );
     assert_eq!(renders_now(&mut h.state), 1);
 }
 
@@ -1910,5 +1912,313 @@ fn pending_activation_is_tried_once_for_a_buffer_before_ack_configure() {
     remap(&mut h, &mut app);
     assert!(launcher_only(&h), "the one attempt is used up");
     assert_eq!(h.state.activate_app("one"), Ok(()));
+    assert!(app_shown(&h, "one"));
+}
+
+/// Commit without attaching a buffer, optionally with damage or a frame request.
+fn commit_without_buffer(client: &SurfaceClient, damage: bool, frame: bool) {
+    let surface = client.surface.as_ref().expect("surface");
+    if damage {
+        surface.damage_buffer(0, 0, 64, 64);
+    }
+    if frame {
+        let _callback = surface.frame(&client.queue.handle(), ());
+    }
+    surface.commit();
+}
+
+fn event_count(h: &Harness, name: &str) -> usize {
+    let events = h.state.shared.events();
+    events.iter().filter(|event| *event == name).count()
+}
+
+#[test]
+fn commit_without_a_buffer_keeps_the_app_in_front() {
+    let (mut h, _launcher) = pending_harness("albox-no-buffer-app");
+    let mut app = windowless_app(&mut h, "one");
+    map(&mut h, &mut app);
+    assert_eq!(h.state.activate_app("one"), Ok(()));
+    settle(&mut h, &mut app);
+    let shown = h.state.selected_app_snapshot();
+
+    for (damage, frame) in [(false, false), (true, false), (false, true)] {
+        commit_without_buffer(&app, damage, frame);
+        settle(&mut h, &mut app);
+        assert!(app_shown(&h, "one"), "damage {damage} frame {frame}");
+    }
+    app.commit_buffer(64, 64);
+    settle(&mut h, &mut app);
+    assert_eq!(h.state.selected_app_snapshot(), shown, "same activation");
+
+    key_sequence(&mut h.state, &[EVDEV_RIGHT]);
+    settle(&mut h, &mut app);
+    let observed = app.observed.lock().unwrap();
+    assert_eq!(
+        (observed.enter, observed.leave),
+        (1, 0),
+        "focus never moved"
+    );
+    assert_eq!(observed.keys.len(), 2, "press and release of Right");
+}
+
+#[test]
+fn commit_without_a_buffer_keeps_the_launcher_and_its_trust() {
+    let (mut h, mut launcher) = pending_harness("albox-no-buffer-launcher");
+    let sample = h.state.launcher_sample_pixel;
+    assert!(sample.is_some());
+
+    for (damage, frame) in [(false, false), (true, false), (false, true)] {
+        commit_without_buffer(&launcher, damage, frame);
+        settle(&mut h, &mut launcher);
+        assert!(launcher_only(&h), "damage {damage} frame {frame}");
+        assert_eq!(h.state.launcher_sample_pixel, sample);
+        assert_eq!(h.state.sample_pixel, sample);
+    }
+    launcher.commit_buffer(64, 64);
+    settle(&mut h, &mut launcher);
+    assert!(launcher_only(&h));
+    assert_eq!(event_count(&h, "launcher_buffer_mapped"), 1);
+    assert_eq!(event_count(&h, "launcher_buffer_unmapped"), 0);
+    let observed = launcher.observed.lock().unwrap();
+    assert_eq!(
+        (observed.enter, observed.leave),
+        (1, 0),
+        "focus never moved"
+    );
+}
+
+#[test]
+fn hidden_app_that_commits_without_a_buffer_can_be_activated() {
+    let (mut h, _launcher) = pending_harness("albox-no-buffer-hidden");
+    let mut app = windowless_app(&mut h, "one");
+    map(&mut h, &mut app);
+    commit_without_buffer(&app, false, true);
+    settle(&mut h, &mut app);
+    assert!(launcher_only(&h), "still hidden");
+
+    app.observed.lock().unwrap().frame_done = false;
+    assert_eq!(h.state.activate_app("one"), Ok(()));
+    assert!(app_shown(&h, "one"), "shown at once, without a new buffer");
+    settle(&mut h, &mut app);
+    assert!(
+        app.observed.lock().unwrap().frame_done,
+        "callback of the hidden time"
+    );
+}
+
+#[test]
+fn null_buffer_still_unmaps_after_commits_without_a_buffer() {
+    let (mut h, _launcher) = pending_harness("albox-null-buffer");
+    let mut app = windowless_app(&mut h, "one");
+    map(&mut h, &mut app);
+    assert_eq!(h.state.activate_app("one"), Ok(()));
+    commit_without_buffer(&app, false, false);
+    commit_without_buffer(&app, true, false);
+    settle(&mut h, &mut app);
+    assert!(app_shown(&h, "one"));
+
+    app.unmap();
+    settle(&mut h, &mut app);
+    assert!(launcher_only(&h), "null buffer");
+
+    // Unmapped stays unmapped until a buffer comes; the request waits for it.
+    assert_eq!(h.state.activate_app("one"), Ok(()));
+    commit_without_buffer(&app, false, false);
+    settle(&mut h, &mut app);
+    assert!(launcher_only(&h), "no buffer yet");
+    app.commit_buffer(64, 64);
+    settle(&mut h, &mut app);
+    assert!(app_shown(&h, "one"));
+}
+
+/// A target whose picture never changes, like the board after a commit without damage.
+struct NothingNew;
+
+impl RenderTarget for NothingNew {
+    fn flip_pending(&self) -> bool {
+        false
+    }
+    fn render(&mut self, _state: &mut AlboxState) -> Result<RenderOutcome, String> {
+        Ok(RenderOutcome::Empty)
+    }
+    fn reset_buffers(&mut self) {}
+}
+
+#[test]
+fn frame_requests_without_a_buffer_are_answered() {
+    let (mut h, _launcher) = pending_harness("albox-frame-only");
+    let mut app = windowless_app(&mut h, "one");
+    map(&mut h, &mut app);
+    assert_eq!(h.state.activate_app("one"), Ok(()));
+    settle(&mut h, &mut app);
+    RenderGate::try_render(&mut h.state, &mut NothingNew, true).unwrap();
+    h.state.gate.callbacks_due = false;
+
+    // The board's steps, without the harness tick that answers everything.
+    for round in 0..3 {
+        commit_without_buffer(&app, false, true);
+        app.conn.flush().unwrap();
+        h.display.dispatch_clients(&mut h.state).unwrap();
+        let rendered = RenderGate::try_render(&mut h.state, &mut NothingNew, true);
+        assert_eq!(rendered, Ok(true), "round {round}");
+        assert!(h.state.gate.callbacks_due, "round {round}");
+        assert_eq!(h.state.present_frame(round), 1, "round {round}");
+        h.state.gate.callbacks_due = false;
+    }
+}
+
+#[test]
+fn destroyed_window_role_unmaps_the_app() {
+    let (mut h, _launcher) = pending_harness("albox-role-destroyed");
+    let mut app = windowless_app(&mut h, "one");
+    let (surface, xdg_surface, toplevel) = extra_toplevel(&app);
+    app.surface = Some(surface.clone());
+    surface.commit();
+    settle(&mut h, &mut app);
+    app.commit_buffer(64, 64);
+    settle(&mut h, &mut app);
+    assert_eq!(h.state.activate_app("one"), Ok(()));
+    assert!(app_shown(&h, "one"));
+
+    toplevel.destroy();
+    xdg_surface.destroy();
+    settle(&mut h, &mut app);
+    assert!(launcher_only(&h), "role destroyed");
+    commit_without_buffer(&app, false, false);
+    settle(&mut h, &mut app);
+    assert!(launcher_only(&h), "commit without a role");
+
+    // The same surface becomes a window again: its old picture must not count.
+    let qh = app.queue.handle();
+    let wm_base = app.data.wm_base.clone().unwrap();
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let _toplevel = xdg_surface.get_toplevel(&qh, ());
+    surface.commit();
+    settle(&mut h, &mut app);
+    assert_eq!(h.state.activate_app("one"), Ok(()));
+    assert!(launcher_only(&h), "no new buffer yet");
+    app.commit_buffer(64, 64);
+    settle(&mut h, &mut app);
+    assert!(app_shown(&h, "one"));
+}
+
+#[test]
+fn closed_subsurfaces_do_not_stay_in_the_list() {
+    let (mut h, _launcher) = pending_harness("albox-closed-children");
+    let mut app = windowless_app(&mut h, "one");
+    map(&mut h, &mut app);
+    assert_eq!(h.state.activate_app("one"), Ok(()));
+    let parent = app.surface.clone().unwrap();
+    let qh = app.queue.handle();
+    for round in 0..30 {
+        let child = app.data.compositor.clone().unwrap().create_surface(&qh, ());
+        let subsurface = app
+            .data
+            .subcompositor
+            .clone()
+            .expect("wl_subcompositor")
+            .get_subsurface(&child, &parent, &qh, ());
+        app.surface = Some(child.clone());
+        app.commit_buffer(16, 16);
+        app.surface = Some(parent.clone());
+        app.commit_buffer(64, 64);
+        settle(&mut h, &mut app);
+        assert_eq!(h.state.mapped.len(), 3, "round {round}: child mapped");
+
+        subsurface.destroy();
+        child.destroy();
+        app.commit_buffer(64, 64);
+        settle(&mut h, &mut app);
+        assert_eq!(h.state.mapped.len(), 2, "round {round}: child gone");
+        assert!(app_shown(&h, "one"), "round {round}");
+    }
+    drop(app);
+    h.pump(20);
+    assert_eq!(h.state.mapped.len(), 1, "after the disconnect");
+    assert!(launcher_only(&h));
+}
+
+#[test]
+fn destroyed_surface_of_an_app_in_front_gives_the_launcher_the_focus_once() {
+    let (mut h, mut launcher) = pending_harness("albox-surface-destroyed");
+    let mut app = windowless_app(&mut h, "one");
+    let (surface, xdg_surface, toplevel) = extra_toplevel(&app);
+    app.surface = Some(surface.clone());
+    surface.commit();
+    settle(&mut h, &mut app);
+    app.commit_buffer(64, 64);
+    settle(&mut h, &mut app);
+    assert_eq!(h.state.activate_app("one"), Ok(()));
+    settle(&mut h, &mut launcher);
+    let focus_events = event_count(&h, "launcher_focus");
+    let enters = launcher.observed.lock().unwrap().enter;
+
+    // The surface goes first, the role after it: one switch, not two.
+    surface.destroy();
+    settle(&mut h, &mut app);
+    assert!(launcher_only(&h), "surface destroyed");
+    toplevel.destroy();
+    xdg_surface.destroy();
+    settle(&mut h, &mut app);
+    settle(&mut h, &mut launcher);
+    assert!(launcher_only(&h), "role destroyed after it");
+    assert_eq!(event_count(&h, "launcher_focus"), focus_events + 1);
+    assert_eq!(launcher.observed.lock().unwrap().enter, enters + 1);
+}
+
+#[test]
+fn closed_launcher_child_surface_leaves_trust_focus_and_screen() {
+    let mut h = Harness::new("albox-launcher-child-closed");
+    let (mut launcher, child, subsurface) = launcher_with_subsurface(&mut h);
+    let sample = h.state.launcher_sample_pixel;
+    let trusted = h.state.shell.trusted_identity();
+    let (enters, leaves) = {
+        let observed = launcher.observed.lock().unwrap();
+        (observed.enter, observed.leave)
+    };
+    assert!(trusted.is_some() && sample.is_some());
+    assert!(h.state.keyboard_focus_is_launcher());
+
+    subsurface.destroy();
+    child.destroy();
+    settle(&mut h, &mut launcher);
+    assert_eq!(h.state.mapped.len(), 1, "child left the list");
+    assert_eq!(renders_now(&mut h.state), 1, "one repaint");
+    assert_eq!(renders_now(&mut h.state), 0, "and no more");
+    assert_eq!(h.state.shell.trusted_identity(), trusted);
+    assert_eq!(h.state.launcher_sample_pixel, sample);
+    assert!(h.state.keyboard_focus_is_launcher());
+    let observed = launcher.observed.lock().unwrap();
+    assert_eq!(
+        (observed.enter, observed.leave),
+        (enters, leaves),
+        "focus never moved"
+    );
+}
+
+#[test]
+fn pending_activation_shows_a_window_whose_surface_had_a_buffer_before_its_role() {
+    let (mut h, _launcher) = pending_harness("albox-pending-buffer-before-role");
+    let mut app = windowless_app(&mut h, "one");
+    assert_eq!(h.state.activate_app("one"), Ok(()));
+
+    let qh = app.queue.handle();
+    let surface = app.data.compositor.clone().unwrap().create_surface(&qh, ());
+    app.surface = Some(surface.clone());
+    app.commit_buffer(16, 16);
+    settle(&mut h, &mut app);
+    assert!(launcher_only(&h), "a surface without a role is no window");
+
+    let xdg_surface = app
+        .data
+        .wm_base
+        .clone()
+        .unwrap()
+        .get_xdg_surface(&surface, &qh, ());
+    let _toplevel = xdg_surface.get_toplevel(&qh, ());
+    surface.commit();
+    settle(&mut h, &mut app);
+    app.commit_buffer(64, 64);
+    settle(&mut h, &mut app);
     assert!(app_shown(&h, "one"));
 }

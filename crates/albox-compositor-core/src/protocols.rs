@@ -55,55 +55,47 @@ impl CompositorHandler for AlboxState {
         &client.get_data::<ClientState>().unwrap().compositor_state
     }
 
+    /// A destroyed surface is unmapped, whatever its role was.
+    fn destroyed(&mut self, surface: &WlSurface) {
+        self.unmap_surface(surface);
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
         self.gate.mark_dirty();
-        let mapped = smithay::wayland::compositor::with_states(surface, |states| {
+        // `None`: this commit attached nothing, so the surface keeps its buffer and
+        // its state. Read before the handler below takes the assignment.
+        let attached = smithay::wayland::compositor::with_states(surface, |states| {
             states
                 .cached_state
                 .get::<SurfaceAttributes>()
                 .current()
                 .buffer
                 .as_ref()
-                .is_some_and(|b| {
+                .map(|buffer| {
                     matches!(
-                        b,
+                        buffer,
                         smithay::wayland::compositor::BufferAssignment::NewBuffer(_)
                     )
                 })
         });
-        let trusted = self
-            .shell
-            .trusted_identity()
-            .map(|identity| identity.matches_surface(surface))
-            .unwrap_or(false);
-        let was_mapped = self.mapped.iter().any(|existing| existing == surface);
-        if mapped && !was_mapped {
-            self.mapped.push(surface.clone());
-            if trusted {
-                self.shared.record("launcher_buffer_mapped");
-                println!("LAUNCHER_BUFFER_MAPPED");
-            }
-        }
-        if !mapped {
-            // A NULL-buffer commit before the first buffer is the normal
-            // xdg-shell handshake (winit sends one before waiting for the
-            // configure); only a commit after a mapped buffer is an unmap.
-            self.mapped.retain(|existing| existing != surface);
-            if was_mapped {
-                if trusted {
-                    self.shared.record("launcher_buffer_unmapped");
-                    println!("LAUNCHER_BUFFER_UNMAPPED");
+        match attached {
+            Some(true) if !self.mapped.contains(surface) => {
+                self.mapped.push(surface.clone());
+                if self.surface_is_trusted_launcher(surface) {
+                    self.shared.record("launcher_buffer_mapped");
+                    println!("LAUNCHER_BUFFER_MAPPED");
                 }
-                self.revoke_surface(surface);
+                self.complete_pending_activation(surface);
+                self.focus_foreground();
             }
+            Some(false) => self.unmap_surface(surface),
+            _ => {}
         }
-        if mapped && !was_mapped {
-            self.complete_pending_activation(surface);
-            self.focus_foreground();
+        if attached.is_some() {
+            let pixel = crate::state::sample_surface_pixel(surface);
+            self.sample_pixel = pixel;
+            self.record_launcher_sample(surface, pixel);
         }
-        let pixel = crate::state::sample_surface_pixel(surface);
-        self.sample_pixel = pixel;
-        self.record_launcher_sample(surface, pixel);
         // Read the buffer type before the handler below takes the buffer.
         if self.pacing.debug_on() {
             let dmabuf = smithay::wayland::compositor::with_states(surface, |states| {
@@ -140,6 +132,8 @@ impl XdgShellHandler for AlboxState {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         self.record_event("new_toplevel");
+        // A buffer from before the role does not make the new window mapped.
+        self.unmap_surface(surface.wl_surface());
         let trusted = self.register_toplevel(&surface);
         if trusted {
             self.shared.record("launcher_toplevel");
@@ -148,6 +142,11 @@ impl XdgShellHandler for AlboxState {
         } else {
             surface.send_configure();
         }
+    }
+
+    /// A window without its role is unmapped, even if the client keeps the surface.
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        self.unmap_surface(surface.wl_surface());
     }
 
     fn ack_configure(

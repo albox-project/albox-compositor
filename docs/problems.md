@@ -13,7 +13,6 @@ the GPU at 432 MHz.
 - [If the flip event never arrives, the screen freezes](#if-the-flip-event-never-arrives-the-screen-freezes)
 - [Without a monitor at start, the compositor exits](#without-a-monitor-at-start-the-compositor-exits)
 - [A new monitor does not get its own mode](#a-new-monitor-does-not-get-its-own-mode)
-- [A commit without a new buffer hides the window](#a-commit-without-a-new-buffer-hides-the-window)
 - [A shared memory client is killed: "Failed to mmap fd"](#a-shared-memory-client-is-killed-failed-to-mmap-fd)
 - [Removing an input device stops the keys](#removing-an-input-device-stops-the-keys)
 - [A key held during a focus change shows up in the next client](#a-key-held-during-a-focus-change-shows-up-in-the-next-client)
@@ -211,9 +210,25 @@ Copy this block to the end of the matching area:
   once without a new buffer loses the screen and focus to the launcher.
 - **Cause:** we take "no new buffer in this commit" as an unmap. In Wayland only a
   null buffer unmaps a window.
-- **Solution:** none yet. The launcher is not affected, because it sends a buffer
-  with every frame.
-- **Status:** open.
+- **Solution:** only a null buffer, the end of the window role or a destroyed
+  surface unmaps a window. A commit that attaches nothing changes neither the
+  screen nor the focus.
+- **Status:** solved. Not checked on the board yet.
+- **Proof:** tests `commit_without_a_buffer_keeps_the_app_in_front`,
+  `null_buffer_still_unmaps_after_commits_without_a_buffer` and
+  `closed_subsurfaces_do_not_stay_in_the_list`.
+
+### Keys go nowhere after an app closes its window
+
+- **Symptom:** the app still runs and the launcher is visible, but it gets no
+  keys until Home is pressed.
+- **Cause:** we did not notice that the window had ended, so the focus stayed on
+  it.
+- **Solution:** the end of a window role, or a destroyed surface, unmaps the
+  window and gives the focus back to the launcher.
+- **Status:** solved. Not checked on the board yet.
+- **Proof:** tests `destroyed_window_role_unmaps_the_app` and
+  `destroyed_surface_of_an_app_in_front_gives_the_launcher_the_focus_once`.
 
 ### A shared memory client is killed: "Failed to mmap fd"
 
