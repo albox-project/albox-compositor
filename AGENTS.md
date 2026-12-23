@@ -16,3 +16,9 @@ were solved. Search it before you debug.
 
 A change that solves or uncovers a problem updates that file in the same commit,
 including its list of open problems. The format is at the top of the file.
+
+Every problem counts, not only one that a code change solves. Record a problem
+found on the board, in a test, in review or by reading the code. If no code
+change goes with it, record it in its own `docs:` commit. Record the workaround
+while a problem is open. When it is solved, update its entry; do not add a second
+one.

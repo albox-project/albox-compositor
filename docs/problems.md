@@ -13,9 +13,12 @@ the GPU at 432 MHz.
 - [If the flip event never arrives, the screen freezes](#if-the-flip-event-never-arrives-the-screen-freezes)
 - [Without a monitor at start, the compositor exits](#without-a-monitor-at-start-the-compositor-exits)
 - [A new monitor does not get its own mode](#a-new-monitor-does-not-get-its-own-mode)
+- [The compositor copies every frame before the display shows it](#the-compositor-copies-every-frame-before-the-display-shows-it)
 - [A shared memory client is killed: "Failed to mmap fd"](#a-shared-memory-client-is-killed-failed-to-mmap-fd)
+- [A launcher with two windows can lose the keys](#a-launcher-with-two-windows-can-lose-the-keys)
 - [Removing an input device stops the keys](#removing-an-input-device-stops-the-keys)
 - [A key held during a focus change shows up in the next client](#a-key-held-during-a-focus-change-shows-up-in-the-next-client)
+- [Only a few keys reach apps](#only-a-few-keys-reach-apps)
 - [The normal build and tests skip the board code](#the-normal-build-and-tests-skip-the-board-code)
 - [clippy fails with the `host` feature](#clippy-fails-with-the-host-feature)
 - [`launcher_disconnect_frees_slot` fails at random](#launcher_disconnect_frees_slot-fails-at-random)
@@ -95,7 +98,8 @@ Copy this block to the end of the matching area:
   (app grid) in the launcher, plus about 7 ms in the compositor. 60 FPS allows
   16.7 ms for both together.
 - **Solution:** none yet. A lighter launcher already brought the drawer from
-  about 39 ms and 20 FPS to these numbers.
+  about 39 ms and 20 FPS to these numbers. To remove the 7 ms, see
+  [the frame copy](#the-compositor-copies-every-frame-before-the-display-shows-it).
 - **Status:** open.
 - **Proof:** panfrost per-process GPU counters and page flip times on the board.
 
@@ -169,6 +173,24 @@ Copy this block to the end of the matching area:
 - **Solution:** none yet. Restart the compositor to choose the mode again.
 - **Status:** open.
 
+### The compositor copies every frame before the display shows it
+
+- **Symptom:** every frame costs about 7 ms of extra GPU time in the compositor,
+  even for a fullscreen app.
+- **Cause:** the display (sun4i mixers) has no IOMMU in the board's device tree.
+  It can scan out only physically contiguous (CMA) buffers. Buffers from the GPU
+  driver (panfrost) are scattered, so the display refuses them. The compositor
+  copies them into its own scanout buffer.
+- **Solution:** none in the image yet. A device tree that puts both display
+  mixers behind the IOMMU was tried on the board. The display then accepted 4 of
+  4 panfrost buffers (0 of 4 before). A 10-minute animation, compositor restarts
+  and an HDMI unplug ran with no IOMMU page faults. Next, ship that device tree,
+  then let the compositor put a fullscreen opaque dmabuf straight on the display.
+  Shared memory clients keep the copy.
+- **Status:** open.
+- **Proof:** a scanout import test on the board. Panfrost buffers were accepted
+  0 of 4 times without the IOMMU and 4 of 4 times with it. Page faults: 0.
+
 ## Windows and surfaces
 
 ### The launcher connects but is never shown or focused
@@ -212,8 +234,10 @@ Copy this block to the end of the matching area:
   null buffer unmaps a window.
 - **Solution:** only a null buffer, the end of the window role or a destroyed
   surface unmaps a window. A commit that attaches nothing changes neither the
-  screen nor the focus.
-- **Status:** solved. Not checked on the board yet.
+  screen nor the focus (2b15a91).
+- **Status:** solved. Checked on the board in an image with 2b15a91 and 291c1cb:
+  apps opened from the launcher stayed on screen and kept the keys, and the board
+  smoke test passed.
 - **Proof:** tests `commit_without_a_buffer_keeps_the_app_in_front`,
   `null_buffer_still_unmaps_after_commits_without_a_buffer` and
   `closed_subsurfaces_do_not_stay_in_the_list`.
@@ -225,8 +249,10 @@ Copy this block to the end of the matching area:
 - **Cause:** we did not notice that the window had ended, so the focus stayed on
   it.
 - **Solution:** the end of a window role, or a destroyed surface, unmaps the
-  window and gives the focus back to the launcher.
-- **Status:** solved. Not checked on the board yet.
+  window and gives the focus back to the launcher (2b15a91).
+- **Status:** solved. Checked on the board in an image with 2b15a91 and 291c1cb:
+  apps opened from the launcher stayed on screen and kept the keys, and the board
+  smoke test passed.
 - **Proof:** tests `destroyed_window_role_unmaps_the_app` and
   `destroyed_surface_of_an_app_in_front_gives_the_launcher_the_focus_once`.
 
@@ -247,10 +273,23 @@ Copy this block to the end of the matching area:
 - **Cause:** an app is shown only after `activate_app`. Right after a launch it
   has no window yet, and the request was refused.
 - **Solution:** the compositor keeps the request for 30 seconds and shows the app
-  when its first window appears. The dispatcher has to send `activate_app` after
-  a launch.
+  when its first window appears (291c1cb). The dispatcher sends `activate_app`
+  after a launch.
 - **Status:** solved.
-- **Proof:** test `pending_activation_shows_the_app_when_its_window_appears`.
+- **Proof:** test `pending_activation_shows_the_app_when_its_window_appears`. On
+  the board, OK on a test app shows it, Home returns to the launcher, and opening
+  it again brings the running app back without a second copy.
+
+### A launcher with two windows can lose the keys
+
+- **Symptom:** Likely: if the launcher has two windows and the focused one
+  closes, the launcher gets no keys until Home. Found by reading the code, not
+  reproduced.
+- **Cause:** Likely: on unmap, the focus goes back to the launcher only through
+  the window that closed (the focus handover after an unmap in `state.rs`). Keys
+  were already lost there before 2b15a91.
+- **Solution:** None yet.
+- **Status:** open.
 
 ## Input
 
@@ -323,6 +362,20 @@ Copy this block to the end of the matching area:
 - **Cause:** smithay lists all keys that are still held when a client gets the
   focus.
 - **Solution:** none yet. Only Home is handled (275452e).
+- **Status:** open.
+
+### Only a few keys reach apps
+
+- **Symptom:** volume, mute, power, media keys (play/pause and others), numbers
+  and letters do nothing. No app receives them.
+- **Cause:** `keysym_for_evdev_key` in
+  `crates/albox-compositor-core/src/input.rs` maps only Up, Down, Left, Right,
+  Enter, Back (Escape), Menu and M. The compositor drops every other key. It
+  handles only Home and the recovery chord itself.
+- **Solution:** none yet. The plan is one key table in the compositor with two
+  groups. System keys (Home, volume, mute, power) are never seen by apps. App
+  keys (media keys, numbers, letters) go to the focused app. Volume goes to an
+  audio service that does not exist yet.
 - **Status:** open.
 
 ## Start, stop and clients
