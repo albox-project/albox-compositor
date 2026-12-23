@@ -1670,3 +1670,245 @@ fn destroyed_subsurface_surface_renders_without_a_parent_commit() {
     }
     assert_eq!(renders_now(&mut h.state), 1);
 }
+
+/// A kiosk with a mapped, focused launcher.
+fn pending_harness(name: &str) -> (Harness, SurfaceClient) {
+    let mut h = Harness::new(name);
+    h.trust_next(true);
+    let mut launcher = SurfaceClient::connect(&mut h);
+    launcher.init_surfaces(&mut h, "launcher");
+    assert!(launcher.wait_for(&mut h, |o| o.configured && o.enter > 0));
+    (h, launcher)
+}
+
+/// A connected app that has no window yet.
+fn windowless_app(h: &mut Harness, label: &str) -> SurfaceClient {
+    h.label_next(label);
+    SurfaceClient::connect(h)
+}
+
+fn settle(h: &mut Harness, client: &mut SurfaceClient) {
+    for _ in 0..15 {
+        client.dispatch(h);
+    }
+}
+
+fn map(h: &mut Harness, client: &mut SurfaceClient) {
+    client.init_surfaces(h, "app");
+    settle(h, client);
+}
+
+fn remap(h: &mut Harness, client: &mut SurfaceClient) {
+    client.unmap();
+    settle(h, client);
+    client.commit_buffer(64, 64);
+    settle(h, client);
+}
+
+fn launcher_only(h: &Harness) -> bool {
+    h.state.keyboard_focus_is_launcher() && h.state.mapped_surfaces().len() == 1
+}
+
+fn app_shown(h: &Harness, label: &str) -> bool {
+    h.state.mapped_surfaces().len() == 2
+        && h.state.keyboard_focus_is_foreground()
+        && h.state
+            .selected_app_snapshot()
+            .is_some_and(|(_, selected, _)| selected == label)
+}
+
+fn activate_aged(h: &mut Harness, label: &str, age: Duration) {
+    // Plain subtraction can panic on a machine that booted a moment ago.
+    let requested = Instant::now()
+        .checked_sub(age)
+        .expect("uptime longer than the age");
+    assert_eq!(h.state.activate_app_at(label, requested), Ok(()));
+}
+
+#[test]
+fn pending_activation_shows_the_app_when_its_window_appears() {
+    let (mut h, mut launcher) = pending_harness("albox-pending-show");
+    let mut app = windowless_app(&mut h, "one");
+    assert_eq!(h.state.activate_app("one"), Ok(()));
+    assert!(launcher_only(&h), "nothing to show yet");
+
+    key_sequence(&mut h.state, &[EVDEV_RIGHT, EVDEV_DOWN]);
+    map(&mut h, &mut app);
+    assert!(app_shown(&h, "one"));
+
+    key_sequence(&mut h.state, &[EVDEV_HOME]);
+    settle(&mut h, &mut app);
+    settle(&mut h, &mut launcher);
+    assert!(launcher_only(&h));
+    assert_eq!(take_home(&app), (vec![], 0));
+    assert_eq!(take_home(&launcher), (vec![], 0));
+}
+
+#[test]
+fn pending_activation_has_a_time_limit() {
+    let (mut h, _launcher) = pending_harness("albox-pending-limit");
+    for (label, seconds, shown) in [("early", 25, true), ("late", 31, false)] {
+        let age = Duration::from_secs(seconds);
+        h.state.select_launcher();
+        let mut app = windowless_app(&mut h, label);
+        activate_aged(&mut h, label, age);
+        map(&mut h, &mut app);
+        assert_eq!(app_shown(&h, label), shown, "age {age:?}");
+        if !shown {
+            remap(&mut h, &mut app);
+            assert!(launcher_only(&h), "an expired request stays expired");
+            assert_eq!(h.state.activate_app(label), Ok(()));
+            assert!(app_shown(&h, label), "a new request shows it");
+        }
+    }
+}
+
+#[test]
+fn pending_activation_refused_for_two_windows_leaves_no_request() {
+    let (mut h, _launcher) = pending_harness("albox-pending-two");
+    let mut app = windowless_app(&mut h, "one");
+    assert_eq!(h.state.activate_app("one"), Ok(()));
+
+    let qh = app.queue.handle();
+    let extra = app.data.compositor.clone().unwrap().create_surface(&qh, ());
+    let extra_xdg = app
+        .data
+        .wm_base
+        .clone()
+        .unwrap()
+        .get_xdg_surface(&extra, &qh, ());
+    let extra_top = extra_xdg.get_toplevel(&qh, ());
+    map(&mut h, &mut app);
+    assert!(launcher_only(&h), "two windows are refused");
+
+    extra_top.destroy();
+    extra_xdg.destroy();
+    extra.destroy();
+    settle(&mut h, &mut app);
+    remap(&mut h, &mut app);
+    assert!(launcher_only(&h), "no request left for a later map");
+
+    assert_eq!(h.state.activate_app("one"), Ok(()));
+    assert!(app_shown(&h, "one"));
+}
+
+#[test]
+fn pending_activation_ends_with_a_newer_one_home_or_disconnect() {
+    let (mut h, _launcher) = pending_harness("albox-pending-end");
+    let mut one = windowless_app(&mut h, "one");
+    let mut two = windowless_app(&mut h, "two");
+    assert_eq!(h.state.activate_app("one"), Ok(()));
+    assert_eq!(h.state.activate_app("two"), Ok(()));
+    map(&mut h, &mut one);
+    assert!(launcher_only(&h), "replaced request");
+    map(&mut h, &mut two);
+    assert!(app_shown(&h, "two"));
+
+    h.state.select_launcher();
+    let mut three = windowless_app(&mut h, "three");
+    assert_eq!(h.state.activate_app("three"), Ok(()));
+    key_sequence(&mut h.state, &[EVDEV_HOME]);
+    map(&mut h, &mut three);
+    assert!(launcher_only(&h), "Home while loading");
+
+    let gone = windowless_app(&mut h, "four");
+    assert_eq!(h.state.activate_app("four"), Ok(()));
+    drop(gone);
+    h.pump(20);
+    assert!(!h.state.label_in_use("four"));
+    let mut again = windowless_app(&mut h, "four");
+    map(&mut h, &mut again);
+    assert!(launcher_only(&h), "disconnect ends the request");
+}
+
+#[test]
+fn pending_activation_ignores_surfaces_that_are_not_windows() {
+    let (mut h, _launcher) = pending_harness("albox-pending-roleless");
+    for (label, seconds, shown) in [("early", 0, true), ("late", 31, false)] {
+        let age = Duration::from_secs(seconds);
+        h.state.select_launcher();
+        let mut app = windowless_app(&mut h, label);
+        activate_aged(&mut h, label, age);
+
+        let qh = app.queue.handle();
+        let roleless = app.data.compositor.clone().unwrap().create_surface(&qh, ());
+        app.surface = Some(roleless);
+        let before = h.state.mapped.len();
+        app.commit_buffer(16, 16);
+        settle(&mut h, &mut app);
+        assert_eq!(h.state.mapped.len(), before + 1, "surface without a role");
+
+        map(&mut h, &mut app);
+        assert_eq!(app_shown(&h, label), shown, "age {age:?}");
+    }
+}
+
+/// Create a toplevel on the client's connection without committing anything.
+fn extra_toplevel(
+    client: &SurfaceClient,
+) -> (
+    wayland_client::protocol::wl_surface::WlSurface,
+    XdgSurface,
+    XdgToplevel,
+) {
+    let qh = client.queue.handle();
+    let compositor = client.data.compositor.clone().unwrap();
+    let surface = compositor.create_surface(&qh, ());
+    let wm_base = client.data.wm_base.clone().unwrap();
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    (surface, xdg_surface, toplevel)
+}
+
+#[test]
+fn pending_activation_is_dropped_by_a_newer_one_for_a_running_app() {
+    let (mut h, _launcher) = pending_harness("albox-pending-newer");
+    let mut running = windowless_app(&mut h, "running");
+    map(&mut h, &mut running);
+
+    let mut one = windowless_app(&mut h, "one");
+    assert_eq!(h.state.activate_app("one"), Ok(()));
+    assert_eq!(h.state.activate_app("running"), Ok(()));
+    map(&mut h, &mut one);
+    assert!(app_shown(&h, "running"), "the newer app keeps the screen");
+
+    // A newer request that is refused replaces the older one too.
+    h.state.select_launcher();
+    let mut two = windowless_app(&mut h, "two");
+    assert_eq!(h.state.activate_app("two"), Ok(()));
+    let _second_window = extra_toplevel(&running);
+    settle(&mut h, &mut running);
+    assert_eq!(h.state.activate_app("running"), Err("app_unavailable"));
+    map(&mut h, &mut two);
+    assert!(launcher_only(&h), "a refused newer request");
+}
+
+#[test]
+fn pending_activation_ends_when_the_launcher_is_cleared() {
+    let (mut h, _launcher) = pending_harness("albox-pending-clear");
+    let mut app = windowless_app(&mut h, "one");
+    assert_eq!(h.state.activate_app("one"), Ok(()));
+    h.state.clear_launcher();
+    map(&mut h, &mut app);
+    assert!(h.state.selected_app_snapshot().is_none());
+}
+
+#[test]
+fn pending_activation_is_tried_once_for_a_buffer_before_ack_configure() {
+    let (mut h, _launcher) = pending_harness("albox-pending-early-buffer");
+    let mut app = windowless_app(&mut h, "one");
+    assert_eq!(h.state.activate_app("one"), Ok(()));
+
+    // No dispatch before the buffer, so the configure is not acknowledged.
+    let (surface, _xdg_surface, _toplevel) = extra_toplevel(&app);
+    app.surface = Some(surface);
+    let before = h.state.mapped.len();
+    app.commit_buffer(64, 64);
+    settle(&mut h, &mut app);
+    assert_eq!(h.state.mapped.len(), before + 1, "the early buffer maps");
+
+    remap(&mut h, &mut app);
+    assert!(launcher_only(&h), "the one attempt is used up");
+    assert_eq!(h.state.activate_app("one"), Ok(()));
+    assert!(app_shown(&h, "one"));
+}

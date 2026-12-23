@@ -445,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn control_activate_rejects_unknown_unmapped_duplicate_and_multiple_toplevels() {
+    fn control_activate_accepts_a_windowless_app_and_rejects_unknown_duplicate_and_launcher() {
         let mut rig = rig(my_uid());
         let results = rig.run(|path| {
             let mut c = connect(&path);
@@ -458,10 +458,7 @@ mod tests {
                 c.request("activate_app", json!({"label": label}))
                     .unwrap()
                     .message
-                    .payload["code"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
+                    .payload
             };
             (
                 duplicate,
@@ -471,16 +468,12 @@ mod tests {
                 request(&mut c, "launcher"),
             )
         });
-        assert_eq!(
-            results,
-            (
-                "duplicate_label".into(),
-                "duplicate_label".into(),
-                "app_unavailable".into(),
-                "app_unavailable".into(),
-                "app_unavailable".into()
-            )
-        );
+        let (duplicate, cross_kind, unknown, windowless, launcher) = results;
+        assert_eq!(duplicate, "duplicate_label");
+        assert_eq!(cross_kind, "duplicate_label");
+        assert_eq!(unknown["code"], "app_unavailable");
+        assert_eq!(windowless, json!({}));
+        assert_eq!(launcher["code"], "app_unavailable");
         assert!(rig
             .state
             .shared

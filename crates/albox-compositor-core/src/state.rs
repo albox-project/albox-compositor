@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use smithay::input::SeatState;
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
@@ -19,6 +20,9 @@ use crate::shell::{CompositorShell, LauncherIdentity};
 
 /// Debug sink name: lines go to `<DEBUG_DIR>/compositor.log`.
 pub const DEBUG_LOG_NAME: &str = "compositor";
+
+/// How long after a launch the app's first window may still take the screen.
+pub const PENDING_ACTIVATION_LIMIT: Duration = Duration::from_secs(30);
 
 /// Keep a debug field value a single token (no spaces, no `=`).
 fn debug_token(value: &str) -> String {
@@ -310,6 +314,8 @@ pub struct AlboxState {
     client_labels: std::collections::HashMap<ClientId, String>,
     foreground: Option<(WlSurface, String, u64)>,
     activation_epoch: u64,
+    /// App asked to the front before its window appeared, and when.
+    pending_activation: Option<(String, Instant)>,
     presented_epoch: Option<u64>,
     app_flip: AppFlipTracker<(WlSurface, u64)>,
     #[cfg(feature = "drm")]
@@ -380,6 +386,7 @@ impl AlboxState {
             client_labels: std::collections::HashMap::new(),
             foreground: None,
             activation_epoch: 0,
+            pending_activation: None,
             presented_epoch: None,
             app_flip: AppFlipTracker::default(),
             #[cfg(feature = "drm")]
@@ -463,7 +470,10 @@ impl AlboxState {
     pub fn drain_disconnects(&mut self) {
         let ids = std::mem::take(&mut *self.disconnects.lock().unwrap());
         for id in ids {
-            self.client_labels.remove(&id);
+            let label = self.client_labels.remove(&id);
+            if label.is_some() && label.as_deref() == self.pending_label() {
+                self.cancel_pending_activation();
+            }
             if self.foreground.as_ref().is_some_and(|(surface, _, _)| {
                 surface.client().map_or(true, |client| client.id() == id)
             }) {
@@ -489,6 +499,7 @@ impl AlboxState {
     }
 
     pub fn clear_launcher(&mut self) {
+        self.cancel_pending_activation();
         self.foreground = None;
         self.app_flip.cancel();
         self.presented_epoch = None;
@@ -568,7 +579,14 @@ impl AlboxState {
             && crate::shell::CompositorShell::surface_is_configured(surface)
     }
 
+    /// Bring an app to the front, now or when its first window appears.
     pub fn activate_app(&mut self, label: &str) -> Result<(), &'static str> {
+        self.activate_app_at(label, Instant::now())
+    }
+
+    /// `activate_app` with the request time given, so that tests need not wait.
+    #[doc(hidden)]
+    pub fn activate_app_at(&mut self, label: &str, requested: Instant) -> Result<(), &'static str> {
         if !self.kiosk_mode || !self.label_in_use(label) {
             return Err("app_unavailable");
         }
@@ -597,10 +615,17 @@ impl AlboxState {
                         .is_some_and(|client| client.id() == *clients[0].0)
             })
             .collect();
-        if toplevels.len() != 1 || !self.valid_surface(toplevels[0].wl_surface()) {
+        let single = toplevels.len() <= 1;
+        let surface = toplevels.first().map(|top| top.wl_surface().clone());
+        // The newest request replaces an older one, whatever its result.
+        self.pending_activation = None;
+        if !single {
             return Err("app_unavailable");
         }
-        let surface = toplevels[0].wl_surface().clone();
+        let Some(surface) = surface.filter(|surface| self.valid_surface(surface)) else {
+            self.pending_activation = Some((label.to_owned(), requested));
+            return Ok(());
+        };
         if self
             .foreground
             .as_ref()
@@ -612,6 +637,37 @@ impl AlboxState {
         }
         self.focus_foreground();
         Ok(())
+    }
+
+    fn pending_label(&self) -> Option<&str> {
+        self.pending_activation
+            .as_ref()
+            .map(|(label, _)| label.as_str())
+    }
+
+    pub fn cancel_pending_activation(&mut self) {
+        self.pending_activation = None;
+    }
+
+    /// A surface was mapped. If it is a window of the app that waits for the front,
+    /// try once to show it; the request ends here whatever the result.
+    pub fn complete_pending_activation(&mut self, surface: &WlSurface) {
+        let Some((label, requested)) = self.pending_activation.clone() else {
+            return;
+        };
+        let is_window = self
+            .xdg_shell_state
+            .toplevel_surfaces()
+            .iter()
+            .any(|top| top.wl_surface() == surface);
+        let owner = surface.client().map(|client| client.id());
+        if !is_window || owner.and_then(|id| self.client_label(&id)) != Some(label.as_str()) {
+            return;
+        }
+        if requested.elapsed() < PENDING_ACTIVATION_LIMIT {
+            let _ = self.activate_app(&label);
+        }
+        self.pending_activation = None;
     }
 
     pub fn selected_app_snapshot(&self) -> Option<(WlSurface, String, u64)> {

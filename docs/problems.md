@@ -206,9 +206,9 @@ Copy this block to the end of the matching area:
 
 ### A commit without a new buffer hides the window
 
-- **Symptom:** a client that commits other state, but no new buffer, would lose
-  its place on the screen and its focus. Found by reading the code, not
-  reproduced.
+- **Symptom:** a client that commits other state, but no new buffer, loses its
+  place on the screen and its focus. Reproduced: an app in front that commits
+  once without a new buffer loses the screen and focus to the launcher.
 - **Cause:** we take "no new buffer in this commit" as an unmap. In Wayland only a
   null buffer unmaps a window.
 - **Solution:** none yet. The launcher is not affected, because it sends a buffer
@@ -225,6 +225,17 @@ Copy this block to the end of the matching area:
 - **Status:** open. The client we hit it with is fixed.
 - **Proof:** the client's test fails with the write seal and passes without it.
   After the fix its first picture appeared on the board.
+
+### An app opened from the launcher never appears
+
+- **Symptom:** the app runs, but the launcher stays on the screen.
+- **Cause:** an app is shown only after `activate_app`. Right after a launch it
+  has no window yet, and the request was refused.
+- **Solution:** the compositor keeps the request for 30 seconds and shows the app
+  when its first window appears. The dispatcher has to send `activate_app` after
+  a launch.
+- **Status:** solved.
+- **Proof:** test `pending_activation_shows_the_app_when_its_window_appears`.
 
 ## Input
 

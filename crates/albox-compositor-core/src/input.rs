@@ -155,6 +155,7 @@ fn route_evdev_key(
             }
             return (true, "home_release");
         }
+        state.cancel_pending_activation();
         if state.keyboard_focus_is_launcher() && state.keyboard_focus_is_foreground() {
             state.home_forwarded = Some(time_msec);
             forward_key(state, code, key_state, time_msec);

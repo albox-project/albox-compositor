@@ -98,6 +98,7 @@ impl CompositorHandler for AlboxState {
             }
         }
         if mapped && !was_mapped {
+            self.complete_pending_activation(surface);
             self.focus_foreground();
         }
         let pixel = crate::state::sample_surface_pixel(surface);

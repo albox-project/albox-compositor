@@ -15,8 +15,13 @@ Implemented in `bins/albox-compositor/src/control.rs`; backend wiring is a later
   Duplicate live labels (including across kinds) get `duplicate_label`. Bad input gets
   `bad_request`, an unknown op `unknown_op`.
 - Request `activate_app{label}` accepts only the exact label of one live minted app
-  with one configured, buffer-mapped xdg toplevel. An unavailable, unmapped,
+  with one configured, buffer-mapped xdg toplevel. An unavailable,
   launcher or ambiguous label gets `app_unavailable` without changing focus.
+  For a live app without a mapped window the reply is also ok. It then means
+  accepted, not shown yet: the app comes to the front when its first window
+  appears, if that is within 30 seconds. A newer `activate_app`, Home, or the end
+  of the app or launcher cancels it. If the app has two toplevels at that moment,
+  the request is dropped.
   Home goes to the launcher when it is focused; from an app it returns to the
   launcher, and neither press nor release reaches any client. Physical M (evdev 50)
   goes only to a focused launcher. D-pad, Enter and Back go to the focused foreground window.
