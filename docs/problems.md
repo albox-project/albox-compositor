@@ -464,6 +464,16 @@ Copy this block to the end of the matching area:
   uses.
 - **Status:** open.
 
+### CI fails with "items after a test module"
+
+- **Symptom:** CI fails at the clippy step, although the code did not change.
+- **Cause:** CI uses the newest stable Rust. Clippy in Rust 1.101 rejects a test
+  module that is not at the end of its file, and `flip_tests` was in the middle
+  of `state.rs`.
+- **Solution:** move `flip_tests` to the end of the file. Keep test modules last.
+- **Status:** solved.
+- **Proof:** the three CI commands pass with Rust 1.101.
+
 ## Tests
 
 ### `launcher_disconnect_frees_slot` fails at random

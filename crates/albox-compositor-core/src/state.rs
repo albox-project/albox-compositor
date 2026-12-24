@@ -74,97 +74,6 @@ impl<T> AppFlipTracker<T> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod flip_tests {
-    use super::{format_focus, AppFlipTracker};
-
-    /// True when `line` matches `^[A-Z0-9_]+( [a-z0-9_]+=[^ ]+)* t_ms=[0-9]+$`.
-    pub(crate) fn line_grammar_ok(line: &str) -> bool {
-        let mut parts = line.split(' ');
-        let Some(tag) = parts.next() else {
-            return false;
-        };
-        if tag.is_empty()
-            || !tag
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-        {
-            return false;
-        }
-        let rest: Vec<&str> = parts.collect();
-        let Some((last, fields)) = rest.split_last() else {
-            return false;
-        };
-        let t_ok = last
-            .strip_prefix("t_ms=")
-            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
-        t_ok && fields.iter().all(|f| {
-            f.split_once('=').is_some_and(|(k, v)| {
-                !k.is_empty()
-                    && k.chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-                    && !v.is_empty()
-            })
-        })
-    }
-
-    #[test]
-    fn events_are_bounded() {
-        let shared = super::SharedState::new();
-        let mut last_len = 0;
-        for i in 0..10_000 {
-            shared.record(format!("e{i}"));
-            let len = shared.events_len();
-            assert!(len <= super::EVENTS_CAP && len != last_len);
-            last_len = len;
-        }
-        assert_eq!(shared.events().last().unwrap(), "e9999");
-    }
-
-    #[test]
-    fn format_focus_matches_grammar() {
-        let mut out = String::new();
-        format_focus(&mut out, "launcher", "app", "my app=1", "focus_foreground");
-        assert_eq!(
-            out,
-            " from=launcher to=app label=my_app_1 why=focus_foreground"
-        );
-        assert!(line_grammar_ok(&format!("COMPOSITOR_FOCUS{out} t_ms=12")));
-        assert!(!line_grammar_ok("COMPOSITOR_FOCUS a b t_ms=1"));
-    }
-
-    #[test]
-    fn focus_closure_not_called_when_log_absent() {
-        let mut called = false;
-        super::debug_line("albox-t914-absent", "COMPOSITOR_FOCUS", |_| called = true);
-        assert!(!called);
-    }
-
-    #[test]
-    fn drm_app_presented_only_after_successful_flip() {
-        let mut tracker = AppFlipTracker::<(&str, u64)>::default();
-        assert_eq!(
-            tracker.submitted(1),
-            None,
-            "mint and activation never queue a flip"
-        );
-        tracker.queued(1, None);
-        assert_eq!(tracker.submitted(1), None, "launcher-only frame");
-        tracker.queued(2, Some(("app", 1)));
-        assert_eq!(tracker.submitted(3), None, "stale flip id");
-        tracker.queued(4, Some(("app", 1)));
-        tracker.cancel();
-        assert_eq!(tracker.submitted(4), None, "failed submit");
-        tracker.queued(5, Some(("app", 1)));
-        assert_eq!(
-            tracker.submitted(5),
-            Some(("app", 1)),
-            "retry after failed submit"
-        );
-        assert_eq!(tracker.submitted(5), None, "one completion per flip");
-    }
-}
-
 pub struct RuntimeDir {
     path: PathBuf,
     owned: bool,
@@ -974,4 +883,95 @@ pub fn sample_surface_pixel(surface: &WlSurface) -> Option<[u8; 4]> {
         .ok()
         .flatten()
     })
+}
+
+#[cfg(test)]
+pub(crate) mod flip_tests {
+    use super::{format_focus, AppFlipTracker};
+
+    /// True when `line` matches `^[A-Z0-9_]+( [a-z0-9_]+=[^ ]+)* t_ms=[0-9]+$`.
+    pub(crate) fn line_grammar_ok(line: &str) -> bool {
+        let mut parts = line.split(' ');
+        let Some(tag) = parts.next() else {
+            return false;
+        };
+        if tag.is_empty()
+            || !tag
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            return false;
+        }
+        let rest: Vec<&str> = parts.collect();
+        let Some((last, fields)) = rest.split_last() else {
+            return false;
+        };
+        let t_ok = last
+            .strip_prefix("t_ms=")
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        t_ok && fields.iter().all(|f| {
+            f.split_once('=').is_some_and(|(k, v)| {
+                !k.is_empty()
+                    && k.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                    && !v.is_empty()
+            })
+        })
+    }
+
+    #[test]
+    fn events_are_bounded() {
+        let shared = super::SharedState::new();
+        let mut last_len = 0;
+        for i in 0..10_000 {
+            shared.record(format!("e{i}"));
+            let len = shared.events_len();
+            assert!(len <= super::EVENTS_CAP && len != last_len);
+            last_len = len;
+        }
+        assert_eq!(shared.events().last().unwrap(), "e9999");
+    }
+
+    #[test]
+    fn format_focus_matches_grammar() {
+        let mut out = String::new();
+        format_focus(&mut out, "launcher", "app", "my app=1", "focus_foreground");
+        assert_eq!(
+            out,
+            " from=launcher to=app label=my_app_1 why=focus_foreground"
+        );
+        assert!(line_grammar_ok(&format!("COMPOSITOR_FOCUS{out} t_ms=12")));
+        assert!(!line_grammar_ok("COMPOSITOR_FOCUS a b t_ms=1"));
+    }
+
+    #[test]
+    fn focus_closure_not_called_when_log_absent() {
+        let mut called = false;
+        super::debug_line("albox-t914-absent", "COMPOSITOR_FOCUS", |_| called = true);
+        assert!(!called);
+    }
+
+    #[test]
+    fn drm_app_presented_only_after_successful_flip() {
+        let mut tracker = AppFlipTracker::<(&str, u64)>::default();
+        assert_eq!(
+            tracker.submitted(1),
+            None,
+            "mint and activation never queue a flip"
+        );
+        tracker.queued(1, None);
+        assert_eq!(tracker.submitted(1), None, "launcher-only frame");
+        tracker.queued(2, Some(("app", 1)));
+        assert_eq!(tracker.submitted(3), None, "stale flip id");
+        tracker.queued(4, Some(("app", 1)));
+        tracker.cancel();
+        assert_eq!(tracker.submitted(4), None, "failed submit");
+        tracker.queued(5, Some(("app", 1)));
+        assert_eq!(
+            tracker.submitted(5),
+            Some(("app", 1)),
+            "retry after failed submit"
+        );
+        assert_eq!(tracker.submitted(5), None, "one completion per flip");
+    }
 }
