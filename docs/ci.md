@@ -18,9 +18,8 @@ either. CI therefore proves the default-feature code only.
 
 ## Dependency fetch
 
-`albox-ipc` is a git dependency pinned by rev in `Cargo.toml`. CI fetches it
-anonymously over https, so that repository must be readable without
-credentials or the first run fails at fetch.
+`albox-ipc` comes from crates.io like the other dependencies, pinned by
+`Cargo.lock`, so CI needs no access to its repository.
 
 Actions are pinned by tag. `COMPOSITOR_CI_GREEN` is recorded by the manager
 after the first green run.
