@@ -192,7 +192,8 @@ Copy this block to the end of the matching area:
   slower, because of its prefetch for the display, so it waits for that fix.
 - **Status:** open. Not tried on the board with both parts.
 - **Proof:** a scanout import test on the board. Panfrost buffers were accepted
-  0 of 4 times without the IOMMU and 4 of 4 times with it, with no page faults.
+  0 of 4 times without the IOMMU and 4 of 4 times with it. A 10-minute animation,
+  compositor restarts and an HDMI unplug ran with the IOMMU and no page faults.
   The tests in `scanout.rs` check the rules. On the board, `direct` in
   `COMPOSITOR_PRESENT_STATS` counts the frames shown without a copy.
 
