@@ -900,7 +900,7 @@ fn trusted_launcher_is_configured_fullscreen_at_output_size() {
         "4K configure"
     );
 
-    // A non-trusted toplevel gets no kiosk sizing.
+    // A client that is neither the launcher nor a labelled app gets no kiosk sizing.
     let mut fake = SurfaceClient::connect(&mut harness);
     fake.init_surfaces(&mut harness, "fake");
     assert!(
@@ -912,6 +912,31 @@ fn trusted_launcher_is_configured_fullscreen_at_output_size() {
         matches!(fake_top, Some((0, 0, false)) | None),
         "untrusted toplevel sized: {fake_top:?}"
     );
+}
+
+#[test]
+fn labelled_app_is_configured_fullscreen_at_output_size() {
+    let mut harness = Harness::new("albox-app-size");
+    harness.trust_next(true);
+    let mut launcher = SurfaceClient::connect(&mut harness);
+    launcher.init_surfaces(&mut harness, "launcher");
+    harness.label_next("app");
+    let mut app = SurfaceClient::connect(&mut harness);
+    app.init_surfaces(&mut harness, "app");
+    {
+        let seen = app.observed.lock().unwrap();
+        assert_eq!(seen.toplevel, Some((640, 360, true)), "first configure");
+        assert_eq!(seen.toplevel_configures, 1, "no configure without a size");
+    }
+
+    harness.state.configure_output((800, 600), 60_000);
+    for client in [&mut app, &mut launcher] {
+        assert!(
+            client.wait_for(&mut harness, |o| o.toplevel == Some((800, 600, true))),
+            "configure re-sent on output mode change"
+        );
+    }
+    assert_eq!(app.observed.lock().unwrap().toplevel_configures, 2);
 }
 
 #[test]

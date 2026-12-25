@@ -20,6 +20,7 @@ the GPU at 432 MHz.
 - [Only a few keys reach apps](#only-a-few-keys-reach-apps)
 - [The normal build and tests skip the board code](#the-normal-build-and-tests-skip-the-board-code)
 - [clippy fails with the `host` feature](#clippy-fails-with-the-host-feature)
+- [The kiosk tests fail together without `XDG_RUNTIME_DIR`](#the-kiosk-tests-fail-together-without-xdg_runtime_dir)
 - [`launcher_disconnect_frees_slot` fails at random](#launcher_disconnect_frees_slot-fails-at-random)
 - [The kiosk smoke test does not prove the Back key](#the-kiosk-smoke-test-does-not-prove-the-back-key)
 - [The desktop smoke test hangs inside Xwayland](#the-desktop-smoke-test-hangs-inside-xwayland)
@@ -211,6 +212,18 @@ Copy this block to the end of the matching area:
   send it again when the mode changes (96a9f65).
 - **Status:** solved.
 - **Proof:** test `trusted_launcher_is_configured_fullscreen_at_output_size`.
+
+### An app has to guess the screen size
+
+- **Symptom:** an app can open too small, because its first configure event has no
+  size. Found by reading the code.
+- **Cause:** we sent the output size only to the launcher.
+- **Solution:** configure the windows of labelled apps like the launcher's:
+  fullscreen, with the output size, and again when the mode changes. Other clients
+  still choose their own size.
+- **Status:** solved.
+- **Proof:** test `labelled_app_is_configured_fullscreen_at_output_size`. Not
+  checked on the board yet.
 
 ### After Home, the app still covers the launcher
 
@@ -489,6 +502,17 @@ Copy this block to the end of the matching area:
 - **Proof:** the three CI commands pass with Rust 1.101.
 
 ## Tests
+
+### The kiosk tests fail together without `XDG_RUNTIME_DIR`
+
+- **Symptom:** most tests in `kiosk_smoke.rs` panic when the runtime directory is
+  prepared. Each of them passes when it runs alone.
+- **Cause:** all tests of one process share one fallback directory, and the first
+  test that ends removes it for the others.
+- **Solution:** none yet. Set `XDG_RUNTIME_DIR` to a new private directory before
+  `cargo test`.
+- **Status:** open.
+- **Proof:** 37 of 42 tests failed without the variable, and all passed with it.
 
 ### `launcher_disconnect_frees_slot` fails at random
 

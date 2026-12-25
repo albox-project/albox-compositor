@@ -486,11 +486,19 @@ impl AlboxState {
         (dim(physical.w), dim(physical.h)).into()
     }
 
-    /// Size every live trusted toplevel to the output; no-op when unchanged.
-    pub fn configure_launcher(&mut self) {
+    /// True for a window of the launcher or of a labelled app: it fills the screen.
+    pub(crate) fn is_kiosk_window(&self, surface: &WlSurface) -> bool {
+        self.shell.is_launcher_surface(surface)
+            || surface
+                .client()
+                .is_some_and(|client| self.client_labels.contains_key(&client.id()))
+    }
+
+    /// Size every live kiosk window to the output; no-op when unchanged.
+    pub fn configure_windows(&mut self) {
         let size = self.output_logical_size();
         for toplevel in self.xdg_shell_state.toplevel_surfaces() {
-            if toplevel.alive() && self.shell.is_launcher_surface(toplevel.wl_surface()) {
+            if toplevel.alive() && self.is_kiosk_window(toplevel.wl_surface()) {
                 self.shell.configure_toplevel(toplevel, None, size);
             }
         }
@@ -858,7 +866,7 @@ impl AlboxState {
             None,
         );
         self.output.set_preferred(mode);
-        self.configure_launcher();
+        self.configure_windows();
     }
 }
 

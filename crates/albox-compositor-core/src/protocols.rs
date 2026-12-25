@@ -134,11 +134,12 @@ impl XdgShellHandler for AlboxState {
         self.record_event("new_toplevel");
         // A buffer from before the role does not make the new window mapped.
         self.unmap_surface(surface.wl_surface());
-        let trusted = self.register_toplevel(&surface);
-        if trusted {
+        if self.register_toplevel(&surface) {
             self.shared.record("launcher_toplevel");
             println!("LAUNCHER_TOPLEVEL");
-            self.configure_launcher();
+        }
+        if self.is_kiosk_window(surface.wl_surface()) {
+            self.configure_windows();
         } else {
             surface.send_configure();
         }
