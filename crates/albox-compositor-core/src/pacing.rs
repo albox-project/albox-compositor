@@ -20,10 +20,36 @@ pub const FLAG_REFRESH: Duration = Duration::from_secs(1);
 pub const QUIET_AFTER: Duration = Duration::from_millis(250);
 /// Per-flip lines logged at the start of a burst.
 pub const FLIP_LINE_CAP: u32 = 120;
+/// Flips of one kind that stdout reports before it goes quiet.
+pub const STDOUT_FLIP_CAP: u32 = 8;
 /// Period of the tick-statistics line.
 pub const TICK_STATS_PERIOD: Duration = Duration::from_secs(1);
 /// Sample vectors never grow beyond this, whatever the burst length.
 const SAMPLE_CAP: usize = 4096;
+
+/// Decides which flips get their lines on stdout. That goes to the system log, so
+/// an animation must not write there for every frame.
+#[derive(Debug, Default)]
+pub struct FlipLog {
+    kind: Option<&'static str>,
+    reported: u32,
+}
+
+impl FlipLog {
+    /// True for every flip while debugging, otherwise for the first
+    /// [`STDOUT_FLIP_CAP`] flips after the kind changed.
+    pub fn wants(&mut self, kind: &'static str, debug: bool) -> bool {
+        if self.kind != Some(kind) {
+            self.kind = Some(kind);
+            self.reported = 0;
+        }
+        if self.reported < STDOUT_FLIP_CAP {
+            self.reported += 1;
+            return true;
+        }
+        debug
+    }
+}
 
 /// Where debug state is read and lines are written. Tests inject a counting sink.
 pub trait PacingSink {
@@ -509,6 +535,18 @@ mod tests {
         pacing.tick(base, 0);
         assert!(pacing.debug_on());
         pacing
+    }
+
+    #[test]
+    fn stdout_reports_only_the_first_flips_of_a_kind() {
+        let mut log = FlipLog::default();
+        let mut count = |kind, debug| (0..1000).filter(|_| log.wants(kind, debug)).count();
+        assert_eq!(count("CLEAR_ONLY", false), 8);
+        assert_eq!(count("CLIENT_CONTENT", false), 8);
+        assert_eq!(count("CLIENT_CONTENT", false), 0, "same animation");
+        assert_eq!(count("CLIENT_CONTENT", true), 1000, "debug log on");
+        assert_eq!(count("CLIENT_CONTENT", false), 0, "debug log off again");
+        assert_eq!(count("ERROR_SCREEN", false), 8, "a new kind is reported");
     }
 
     #[test]

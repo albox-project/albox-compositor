@@ -95,6 +95,9 @@ documented fallback, and KMS page flips. Frame callbacks are sent as soon as a
 frame is rendered, before the GPU wait and the page flip. If the render changed no
 pixels, the 16 ms timer sends them. If the render fails, no callback is sent.
 `BOARD_DRM_FLIP_COMPLETE` is printed only after a successful `frame_submitted`.
+The flip lines (`BOARD_DRM_FLIP_QUEUED` and `BOARD_DRM_FLIP_COMPLETE`) are printed for the
+first 8 flips after the kind of picture changes. With the debug log on, they are printed for
+every flip.
 On a real `PauseSession` the DRM device is paused and dropped;
 on `ActivateSession` the card is reopened through libseat, the HDMI output is
 reinitialised, and a fresh frame is queued. Pixman is not a success path.

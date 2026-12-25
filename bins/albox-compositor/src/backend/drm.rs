@@ -2,6 +2,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use albox_compositor_core::pacing::FlipLog;
 use albox_compositor_core::scanout::{opaque_layer, scanout_formats, self_test, ScanoutRules};
 use albox_compositor_core::{AlboxState, RenderOutcome, RenderTarget, ScanoutOffer};
 use smithay::backend::allocator::dmabuf::AsDmabuf;
@@ -59,6 +60,9 @@ pub struct DrmBoard {
     /// Frame callbacks sent for the pending flip, for its completion line.
     pending_callbacks: usize,
     pending_direct: bool,
+    /// The pending flip has its line on stdout, so its completion gets one too.
+    pending_logged: bool,
+    flip_log: FlipLog,
     size: (u32, u32),
     /// The display takes GPU buffers, so a fullscreen app can skip the copy.
     scanout_ready: bool,
@@ -366,6 +370,8 @@ impl DrmBoard {
             pending_kind: None,
             pending_callbacks: 0,
             pending_direct: false,
+            pending_logged: false,
+            flip_log: FlipLog::default(),
             size,
             scanout_ready,
             error_layer: ErrorLayer::default(),
@@ -541,11 +547,14 @@ impl DrmBoard {
         self.pending_kind = Some(kind);
         self.pending_callbacks = callbacks;
         self.pending_direct = direct;
-        println!(
-            "BOARD_DRM_FLIP_QUEUED id={id} kind={kind} elements={} connector={}",
-            elements.len(),
-            self.connector_name
-        );
+        self.pending_logged = self.flip_log.wants(kind, state.pacing.debug_on());
+        if self.pending_logged {
+            println!(
+                "BOARD_DRM_FLIP_QUEUED id={id} kind={kind} elements={} connector={}",
+                elements.len(),
+                self.connector_name
+            );
+        }
         Ok(RenderOutcome::Queued)
     }
 
@@ -565,7 +574,9 @@ impl DrmBoard {
                 self.pending_flip = None;
                 let kind = self.pending_kind.take().unwrap_or("UNKNOWN");
                 let callbacks = self.pending_callbacks;
-                println!("BOARD_DRM_FLIP_COMPLETE id={id} kind={kind} callbacks={callbacks}");
+                if self.pending_logged {
+                    println!("BOARD_DRM_FLIP_COMPLETE id={id} kind={kind} callbacks={callbacks}");
+                }
                 if state.pacing.debug_on() {
                     state.pacing.add_stdout_lines(1);
                     state

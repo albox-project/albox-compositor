@@ -154,6 +154,18 @@ Copy this block to the end of the matching area:
 - **Proof:** test `commit_counts_buffer_type_and_marks_dirty`. The board shows
   `dmabuf` above 0.
 
+### The system log fills up while an app moves
+
+- **Symptom:** at 59 frames per second, the 5 MB of system log on the SD card
+  covered only about 16 minutes. The messages of other services were lost.
+- **Cause:** we printed two lines to stdout for every page flip. Stdout goes to the
+  system log.
+- **Solution:** print them only for the first 8 flips after the kind of picture
+  changes. With the debug log on, print all of them.
+- **Status:** solved.
+- **Proof:** test `stdout_reports_only_the_first_flips_of_a_kind`. Not checked on
+  the board yet.
+
 ### Without a monitor at start, the compositor exits
 
 - **Symptom:** `BOARD_DRM_FATAL no connected HDMI connector`, then exit code 1.
