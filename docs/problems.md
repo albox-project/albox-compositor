@@ -163,19 +163,20 @@ Copy this block to the end of the matching area:
 - **Solution:** print them only for the first 8 flips after the kind of picture
   changes. With the debug log on, print all of them.
 - **Status:** solved.
-- **Proof:** test `stdout_reports_only_the_first_flips_of_a_kind`. Not checked on
-  the board yet.
+- **Proof:** test `stdout_reports_only_the_first_flips_of_a_kind`. On the board,
+  120 s of animation added 51 log lines.
 
 ### Display errors fill the log after a console switch
 
 - **Symptom:** after a switch to a text console and back, `BOARD_DRM_EVENT_ERROR`
   is logged up to once per frame.
-- **Cause:** Likely: each return opens the display again and adds a new event
+- **Cause:** each return opens the display again and adds a new event
   source, but the source of the old, paused device stayed in the event loop.
 - **Solution:** remove the old event source when the session pauses.
 - **Status:** solved.
-- **Proof:** seen on the board with the old code. The fix is not checked on the
-  board yet.
+- **Proof:** on the board, the old code watched 2 and then 3 display devices after
+  one and two switches. With the fix it stays at 1, and there was no error in 7
+  switches.
 
 ### Without a monitor at start, the compositor exits
 
@@ -352,8 +353,8 @@ Copy this block to the end of the matching area:
 - **Solution:** suspend libinput when the session pauses, and resume it when the
   session is active again.
 - **Status:** solved.
-- **Proof:** seen on the board with the old code. The fix is not checked on the
-  board yet.
+- **Proof:** on the board, all 6 input devices came back and injected keys worked
+  after 7 of 7 switches. With the old code none came back.
 
 ### Input devices are not reported until the first key press
 
