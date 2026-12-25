@@ -88,6 +88,8 @@ pub struct Pacing<S: PacingSink = LogSink> {
     key_lat: Vec<f64>,
     qlat: Vec<f64>,
     last_qlat: f64,
+    /// Flips of the burst that showed a client buffer without a copy.
+    direct: u64,
     dmabuf: u64,
     shm: u64,
     pending_key: Option<Instant>,
@@ -132,6 +134,7 @@ impl<S: PacingSink> Pacing<S> {
             key_lat: Vec::new(),
             qlat: Vec::new(),
             last_qlat: 0.0,
+            direct: 0,
             dmabuf: 0,
             shm: 0,
             pending_key: None,
@@ -178,6 +181,7 @@ impl<S: PacingSink> Pacing<S> {
         self.key_lat.clear();
         self.qlat.clear();
         self.last_qlat = 0.0;
+        self.direct = 0;
         self.dmabuf = 0;
         self.shm = 0;
         self.pending_key = None;
@@ -323,8 +327,9 @@ impl<S: PacingSink> Pacing<S> {
         self.stdout_lines += count;
     }
 
-    /// A flip completed. `kind` is the DRM kind name (`CLIENT_CONTENT`, ...).
-    pub fn on_flip(&mut self, now: Instant, id: u64, kind: &str) {
+    /// A flip completed. `kind` is the DRM kind name (`CLIENT_CONTENT`, ...);
+    /// `direct` means the display showed a client buffer without a copy.
+    pub fn on_flip(&mut self, now: Instant, id: u64, kind: &str, direct: bool) {
         if !self.debug_on {
             return;
         }
@@ -354,6 +359,7 @@ impl<S: PacingSink> Pacing<S> {
             );
         }
         self.flips += 1;
+        self.direct += u64::from(direct);
         self.window_flips += 1;
         if self.flip_lines < FLIP_LINE_CAP {
             self.flip_lines += 1;
@@ -380,14 +386,14 @@ impl<S: PacingSink> Pacing<S> {
         let frames = self.flips;
         let refresh = self.refresh_ms;
         let kind = self.kind;
-        let (dmabuf, shm) = (self.dmabuf, self.shm);
+        let (direct, dmabuf, shm) = (self.direct, self.dmabuf, self.shm);
         self.sink.line("COMPOSITOR_PRESENT_STATS", &mut |out| {
             let _ = write!(
                 out,
                 " frames={frames} min_ms={min:.1} median_ms={median:.1} max_ms={max:.1} \
                  over2={over2} refresh_ms={refresh:.1} kind={kind} dmabuf={dmabuf} shm={shm} \
                  key_lat_min_ms={kmin:.1} key_lat_median_ms={kmed:.1} key_lat_max_ms={kmax:.1} \
-                 qlat_min_ms={qmin:.1} qlat_median_ms={qmed:.1} qlat_max_ms={qmax:.1}"
+                 qlat_min_ms={qmin:.1} qlat_median_ms={qmed:.1} qlat_max_ms={qmax:.1} direct={direct}"
             );
         });
     }
@@ -518,7 +524,7 @@ mod tests {
         pacing.on_queue(at(base, 14));
         // Flips at 20, 36, 56, 156 -> intervals 16, 20, 100.
         for (i, t) in [20u64, 36, 56, 156].into_iter().enumerate() {
-            pacing.on_flip(at(base, t), i as u64 + 1, "CLIENT_CONTENT");
+            pacing.on_flip(at(base, t), i as u64 + 1, "CLIENT_CONTENT", i > 0);
         }
         pacing.tick(at(base, 500), 0);
         let stats = pacing
@@ -532,7 +538,7 @@ mod tests {
             "COMPOSITOR_PRESENT_STATS frames=4 min_ms=16.0 median_ms=20.0 max_ms=100.0 \
              over2=1 refresh_ms=16.7 kind=client_content dmabuf=1 shm=1 \
              key_lat_min_ms=4.0 key_lat_median_ms=4.0 key_lat_max_ms=4.0 \
-             qlat_min_ms=4.0 qlat_median_ms=4.0 qlat_max_ms=4.0 t_ms=1"
+             qlat_min_ms=4.0 qlat_median_ms=4.0 qlat_max_ms=4.0 direct=3 t_ms=1"
         );
         assert!(line_grammar_ok(stats));
         let flips: Vec<_> = pacing
@@ -559,7 +565,7 @@ mod tests {
         pacing.on_render(false);
         pacing.on_sync(Duration::from_millis(2));
         pacing.on_queue(at(base, 11));
-        pacing.on_flip(at(base, 24), 1, "CLIENT_CONTENT");
+        pacing.on_flip(at(base, 24), 1, "CLIENT_CONTENT", false);
         pacing.tick(at(base, 500), 0);
         let lines = &pacing.sink().lines;
         let stats = lines
@@ -595,7 +601,7 @@ mod tests {
             pacing.on_key(at(base, key));
             pacing.on_flush(at(base, flush));
         }
-        pacing.on_flip(at(base, 100), 1, "CLIENT_CONTENT");
+        pacing.on_flip(at(base, 100), 1, "CLIENT_CONTENT", false);
         pacing.tick(at(base, 400), 0);
         let stats = &pacing
             .sink()
@@ -629,7 +635,7 @@ mod tests {
             pacing.on_sync(Duration::from_millis(1));
             pacing.on_queue(t);
             pacing.add_stdout_lines(3);
-            pacing.on_flip(t, i, "CLIENT_CONTENT");
+            pacing.on_flip(t, i, "CLIENT_CONTENT", false);
         }
         assert!(pacing.sink().lines.is_empty(), "no line built");
         assert_eq!(
@@ -702,7 +708,7 @@ mod tests {
         // Activity window.
         pacing.on_render(false);
         pacing.on_render(true);
-        pacing.on_flip(at(base, 12_000), 1, "CLEAR_ONLY");
+        pacing.on_flip(at(base, 12_000), 1, "CLEAR_ONLY", false);
         pacing.tick(at(base, 12_100), 7);
         pacing.tick(at(base, 13_200), 7);
         let ticks: Vec<_> = pacing
@@ -755,7 +761,7 @@ mod tests {
         let base = Instant::now();
         let mut pacing = enabled_pacing(base);
         for i in 0..200u64 {
-            pacing.on_flip(at(base, i * 16), i, "CLIENT_CONTENT");
+            pacing.on_flip(at(base, i * 16), i, "CLIENT_CONTENT", false);
         }
         let n = pacing
             .sink()

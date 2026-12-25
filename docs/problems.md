@@ -177,19 +177,24 @@ Copy this block to the end of the matching area:
 
 - **Symptom:** every frame costs about 7 ms of extra GPU time in the compositor,
   even for a fullscreen app.
-- **Cause:** the display (sun4i mixers) has no IOMMU in the board's device tree.
-  It can scan out only physically contiguous (CMA) buffers. Buffers from the GPU
-  driver (panfrost) are scattered, so the display refuses them. The compositor
-  copies them into its own scanout buffer.
-- **Solution:** none in the image yet. A device tree that puts both display
-  mixers behind the IOMMU was tried on the board. The display then accepted 4 of
-  4 panfrost buffers (0 of 4 before). A 10-minute animation, compositor restarts
-  and an HDMI unplug ran with no IOMMU page faults. Next, ship that device tree,
-  then let the compositor put a fullscreen opaque dmabuf straight on the display.
-  Shared memory clients keep the copy.
-- **Status:** open.
+- **Cause:** two things. The display (sun4i mixers) has no IOMMU in the board's
+  device tree, so it takes only physically contiguous (CMA) buffers, and buffers
+  from the GPU driver (panfrost) are scattered. And the compositor never offered a
+  client buffer to the display: smithay refuses buffers that do not carry the node
+  of the display card, and clients did not know the display needs LINEAR.
+- **Solution:** the compositor part is written. At start it tests if the display
+  takes four GPU buffers (`BOARD_DRM_SCANOUT ready=`). If so, clients are told to
+  prefer LINEAR, and a fullscreen app's buffer goes straight to the display if it
+  has the exact size and line length of the compositor's own buffers. All other
+  buffers are copied as before, in the same frame. The app in front then counts as
+  opaque, so the launcher does not show through it. The device tree with the IOMMU
+  is still missing in the image. On its own, the IOMMU made an animation about 5%
+  slower, because of its prefetch for the display, so it waits for that fix.
+- **Status:** open. Not tried on the board with both parts.
 - **Proof:** a scanout import test on the board. Panfrost buffers were accepted
-  0 of 4 times without the IOMMU and 4 of 4 times with it. Page faults: 0.
+  0 of 4 times without the IOMMU and 4 of 4 times with it, with no page faults.
+  The tests in `scanout.rs` check the rules. On the board, `direct` in
+  `COMPOSITOR_PRESENT_STATS` counts the frames shown without a copy.
 
 ## Windows and surfaces
 

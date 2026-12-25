@@ -141,6 +141,11 @@ wayland-scanner client-header /usr/share/wayland-protocols/stable/xdg-shell/xdg-
 CC=aarch64-linux-gnu-gcc SYSROOT=/path/to/board-sysroot ./build-egl-client.sh
 ```
 
+Started with `--alpha`, the client fills the screen with a moving picture in an
+alpha format. It has a half-transparent band and an area with alpha 0, both with a
+colour. Use it to check direct scanout: the picture must look the same with a copy
+and without one, and the launcher must not show through.
+
 Board proof:
 
 ```sh

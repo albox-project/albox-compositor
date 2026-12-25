@@ -239,6 +239,7 @@ impl smithay::wayland::dmabuf::DmabufHandler for AlboxState {
         dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
         notifier: smithay::wayland::dmabuf::ImportNotifier,
     ) {
+        use crate::scanout::BufferFacts;
         use smithay::backend::allocator::Buffer;
         let format = dmabuf.format();
         if !self.supported_dmabuf_formats.contains(&format) {
@@ -261,6 +262,13 @@ impl smithay::wayland::dmabuf::DmabufHandler for AlboxState {
             "dmabuf_accepted:{:?}:{:?}",
             format.code, format.modifier
         ));
+        // The display takes only buffers that carry its node.
+        if let (Some(node), Some(client)) = (self.scanout_node, notifier.client()) {
+            let facts = BufferFacts::of(&dmabuf);
+            if self.scanout_marks.admit(client.id(), &facts, dmabuf.weak()) {
+                dmabuf.set_node(node);
+            }
+        }
         let _ = notifier.successful::<Self>();
     }
 }

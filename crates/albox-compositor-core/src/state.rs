@@ -235,6 +235,20 @@ pub struct AlboxState {
     pub supported_dmabuf_formats: smithay::backend::allocator::format::FormatSet,
     #[cfg(feature = "drm")]
     pub feedback_device: Option<(std::path::PathBuf, u64)>,
+    /// The display card, while it can show client buffers without a copy.
+    #[cfg(feature = "drm")]
+    pub(crate) scanout_node: Option<smithay::backend::drm::DrmNode>,
+    #[cfg(feature = "drm")]
+    pub(crate) scanout_marks:
+        crate::scanout::Marks<ClientId, smithay::backend::allocator::dmabuf::WeakDmabuf>,
+}
+
+/// What a display that passed the self-test offers to clients.
+#[cfg(feature = "drm")]
+pub struct ScanoutOffer {
+    pub node: smithay::backend::drm::DrmNode,
+    pub rules: crate::scanout::ScanoutRules,
+    pub formats: Vec<smithay::backend::allocator::Format>,
 }
 
 impl AlboxState {
@@ -306,11 +320,17 @@ impl AlboxState {
             supported_dmabuf_formats: smithay::backend::allocator::format::FormatSet::default(),
             #[cfg(feature = "drm")]
             feedback_device: None,
+            #[cfg(feature = "drm")]
+            scanout_node: None,
+            #[cfg(feature = "drm")]
+            scanout_marks: Default::default(),
         };
         crate::input::install_menu_keymap(&mut state);
         state
     }
 
+    /// Offer the dmabuf formats. With `scanout`, clients are told first about the
+    /// formats the display can show, and their fitting buffers may go there.
     #[cfg(feature = "drm")]
     pub fn init_dmabuf(
         &mut self,
@@ -318,7 +338,9 @@ impl AlboxState {
         formats: smithay::backend::allocator::format::FormatSet,
         device_path: &std::path::Path,
         device_id: u64,
+        scanout: Option<ScanoutOffer>,
     ) -> Result<(), String> {
+        use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags;
         use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufState};
         if !device_path.exists() {
             return Err(format!(
@@ -327,7 +349,18 @@ impl AlboxState {
             ));
         }
         self.supported_dmabuf_formats = formats.clone();
-        let feedback = DmabufFeedbackBuilder::new(device_id, formats)
+        self.scanout_marks
+            .set_rules(scanout.as_ref().map(|offer| offer.rules));
+        self.scanout_node = scanout.as_ref().map(|offer| offer.node);
+        let mut feedback = DmabufFeedbackBuilder::new(device_id, formats);
+        if let Some(offer) = scanout {
+            feedback = feedback.add_preference_tranche(
+                offer.node.dev_id(),
+                Some(TrancheFlags::Scanout),
+                offer.formats,
+            );
+        }
+        let feedback = feedback
             .build()
             .map_err(|error| format!("dmabuf feedback: {error}"))?;
         if self.dmabuf_state.is_none() {

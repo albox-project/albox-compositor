@@ -362,6 +362,8 @@ fn register_drm_notifier(
                             let dh = state.display.handle();
                             state.albox.gate.frame_lost(&mut BoardTarget { drm, dh });
                         }
+                        // The flip released the buffer the display showed before.
+                        state.flush_clients();
                     }
                     state.try_render();
                 }

@@ -3,6 +3,7 @@ pub mod input;
 pub mod pacing;
 pub mod protocols;
 pub mod render_gate;
+pub mod scanout;
 pub mod shell;
 pub mod state;
 
@@ -17,3 +18,5 @@ pub use shell::{CompositorShell, LauncherIdentity};
 pub use state::{AlboxState, RuntimeDir, SharedState};
 
 pub use state::AppFlipTracker;
+#[cfg(feature = "drm")]
+pub use state::ScanoutOffer;

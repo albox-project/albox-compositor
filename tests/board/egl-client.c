@@ -46,6 +46,9 @@ struct client {
     int post_pair[3];
     int restore_drawn;
     uint32_t configure_serial;
+    /* The last size from the compositor, 0 if it sent none. */
+    int width;
+    int height;
 };
 
 static void xdg_wm_base_ping(void *data, struct xdg_wm_base *base, uint32_t serial) {
@@ -73,11 +76,11 @@ static const struct xdg_surface_listener xdg_surface_listener = { xdg_surface_co
 
 static void xdg_toplevel_configure(void *data, struct xdg_toplevel *toplevel,
                                    int32_t width, int32_t height, struct wl_array *states) {
-    (void)data;
+    struct client *client = data;
     (void)toplevel;
-    (void)width;
-    (void)height;
     (void)states;
+    client->width = width;
+    client->height = height;
 }
 
 static void xdg_toplevel_close(void *data, struct xdg_toplevel *toplevel) {
@@ -366,8 +369,81 @@ static int poll_and_flush(struct client *client, int timeout_ms) {
     return 1;
 }
 
-int main(void) {
+/* A full-screen picture in an alpha format, without an opaque region. The
+ * half-transparent band and the area with alpha 0 have a colour, so the picture
+ * looks the same only if the compositor ignores alpha on every path. */
+static int draw_alpha_frame(struct client *client, int width, int height, int frame) {
+    glViewport(0, 0, width, height);
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(0.1f, 0.2f, 0.4f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, height / 2, width, height / 8);
+    glClearColor(0.5f, 0.25f, 0.0f, 0.5f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glScissor(width / 4, height / 8, width / 2, height / 4);
+    glClearColor(0.0f, 0.6f, 0.2f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    /* A moving bar shows tearing and old frames. */
+    glScissor((frame * 8) % width, 0, 32, height);
+    glClearColor(1.0f, 1.0f, 1.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (eglSwapBuffers(client->egl_display, client->egl_surface) != EGL_TRUE) {
+        fprintf(stderr, "BOARD_EGL_CLIENT_SWAP_FAILED draw=alpha error=0x%x\n", eglGetError());
+        return 0;
+    }
+    return 1;
+}
+
+static int run_alpha(struct client *client) {
+    int width = client->width, height = client->height;
+    for (int frame = 0;; frame++) {
+        if (client->width > 0 && client->height > 0
+            && (client->width != width || client->height != height)) {
+            width = client->width;
+            height = client->height;
+            wl_egl_window_resize(client->window, width, height, 0, 0);
+        }
+        if (!draw_alpha_frame(client, width, height, frame) || poll_and_flush(client, 0) < 0)
+            return 1;
+        if (frame % 500 == 0) {
+            printf("BOARD_EGL_CLIENT_ALPHA frame=%d size=%dx%d\n", frame, width, height);
+            fflush(stdout);
+        }
+    }
+}
+
+/* The first config with exactly 8 bits for each of red and alpha. */
+static int choose_alpha_config(EGLDisplay display, EGLConfig *config) {
+    const EGLint attributes[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_NONE,
+    };
+    EGLConfig configs[64];
+    EGLint count = 0;
+    if (!eglChooseConfig(display, attributes, configs, 64, &count))
+        return 0;
+    for (EGLint i = 0; i < count; i++) {
+        EGLint red = 0, alpha = 0;
+        eglGetConfigAttrib(display, configs[i], EGL_RED_SIZE, &red);
+        eglGetConfigAttrib(display, configs[i], EGL_ALPHA_SIZE, &alpha);
+        if (red == 8 && alpha == 8) {
+            *config = configs[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
     struct client client = { 0 };
+    int alpha = argc > 1 && !strcmp(argv[1], "--alpha");
+    if (argc > 1 && !alpha) {
+        fprintf(stderr, "usage: %s [--alpha]\n", argv[0]);
+        return 2;
+    }
     const char *socket = getenv("WAYLAND_SOCKET");
     int fd = -1;
     if (socket) {
@@ -398,7 +474,8 @@ int main(void) {
     client.toplevel = xdg_surface_get_toplevel(client.xdg_surface);
     xdg_toplevel_add_listener(client.toplevel, &toplevel_listener, &client);
     xdg_toplevel_set_title(client.toplevel, "albox-drm-egl-test");
-    xdg_surface_set_window_geometry(client.xdg_surface, 0, 0, 256, 144);
+    if (!alpha)
+        xdg_surface_set_window_geometry(client.xdg_surface, 0, 0, 256, 144);
     wl_surface_commit(client.surface);
     while (!client.configured) {
         if (poll_and_flush(&client, 2000) < 0)
@@ -406,7 +483,12 @@ int main(void) {
     }
     wl_display_roundtrip(client.display);
 
-    client.window = wl_egl_window_create(client.surface, 256, 144);
+    if (alpha && (client.width <= 0 || client.height <= 0)) {
+        fprintf(stderr, "BOARD_EGL_CLIENT_NO_CONFIGURE_SIZE\n");
+        return 1;
+    }
+    client.window = wl_egl_window_create(client.surface, alpha ? client.width : 256,
+                                         alpha ? client.height : 144);
     if (!client.window) {
         fprintf(stderr, "BOARD_EGL_CLIENT_NO_WINDOW\n");
         return 1;
@@ -425,7 +507,10 @@ int main(void) {
         EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
         EGL_NONE,
     };
-    if (!eglChooseConfig(client.egl_display, attributes, &config, 1, &count) || count < 1) {
+    int found = alpha
+        ? choose_alpha_config(client.egl_display, &config)
+        : eglChooseConfig(client.egl_display, attributes, &config, 1, &count) && count > 0;
+    if (!found) {
         fprintf(stderr, "BOARD_EGL_CLIENT_NO_CONFIG\n");
         return 1;
     }
@@ -454,6 +539,9 @@ int main(void) {
         fprintf(stderr, "BOARD_EGL_CLIENT_UNVERIFIED_RENDERER renderer=%s\n", renderer);
         return 1;
     }
+
+    if (alpha)
+        return run_alpha(&client);
 
     if (!draw(&client, FIRST_COLOR, 0.9f, 0.05f, 0.1f))
         return 1;

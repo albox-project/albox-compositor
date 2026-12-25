@@ -2,19 +2,22 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use albox_compositor_core::{AlboxState, RenderOutcome, RenderTarget};
+use albox_compositor_core::scanout::{opaque_layer, scanout_formats, self_test, ScanoutRules};
+use albox_compositor_core::{AlboxState, RenderOutcome, RenderTarget, ScanoutOffer};
+use smithay::backend::allocator::dmabuf::AsDmabuf;
 use smithay::backend::allocator::format::get_opaque;
 use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
-use smithay::backend::allocator::{Format, Fourcc};
-use smithay::backend::drm::compositor::FrameFlags;
+use smithay::backend::allocator::{Allocator, Buffer, Format, Fourcc, Modifier};
+use smithay::backend::drm::compositor::{FrameFlags, PrimaryPlaneElement};
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
+use smithay::backend::drm::gbm::framebuffer_from_dmabuf;
 use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
 use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmNode};
 use smithay::backend::egl::{EGLContext, EGLDevice, EGLDisplay};
 use smithay::backend::renderer::element::surface::{
     render_elements_from_surface_tree, WaylandSurfaceRenderElement,
 };
-use smithay::backend::renderer::element::Kind;
+use smithay::backend::renderer::element::{Element, Kind};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::ImportDma;
 use smithay::reexports::drm::control::connector::{Interface, State as ConnectorState};
@@ -22,7 +25,7 @@ use smithay::reexports::drm::control::{Device as DrmControlDevice, ModeTypeFlags
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::utils::DeviceFd;
 
-use super::shell_element::{ErrorLayer, ShellElement};
+use super::shell_element::{ErrorLayer, ShellElement, SurfaceElement};
 
 type Alloc = GbmAllocator<DrmDeviceFd>;
 type Exporter = GbmFramebufferExporter<DrmDeviceFd>;
@@ -55,7 +58,10 @@ pub struct DrmBoard {
     pending_kind: Option<&'static str>,
     /// Frame callbacks sent for the pending flip, for its completion line.
     pending_callbacks: usize,
+    pending_direct: bool,
     size: (u32, u32),
+    /// The display takes GPU buffers, so a fullscreen app can skip the copy.
+    scanout_ready: bool,
     error_layer: ErrorLayer,
 }
 
@@ -155,7 +161,7 @@ impl DrmBoard {
         let gbm = GbmDevice::new(device_fd.clone()).map_err(|e| format!("GBM device: {e}"))?;
         let node = DrmNode::from_path(card).map_err(|e| format!("DRM node: {e}"))?;
         let exporter = GbmFramebufferExporter::new(gbm.clone(), Some(node));
-        let allocator = GbmAllocator::new(
+        let mut allocator = GbmAllocator::new(
             gbm.clone(),
             GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
         );
@@ -211,10 +217,6 @@ impl DrmBoard {
             unsafe { GlesRenderer::new(context) }.map_err(|e| format!("GLES renderer: {e}"))?;
         println!("BOARD_EGL_GLES_RENDERER_READY");
 
-        let import_formats = renderer.dmabuf_formats();
-        state
-            .init_dmabuf(dh, import_formats, &gpu_device, gpu_dev_t)
-            .map_err(|error| format!("dmabuf global: {error}"))?;
         let render_formats: Vec<Format> = egl_display
             .dmabuf_render_formats()
             .iter()
@@ -254,6 +256,41 @@ impl DrmBoard {
         );
 
         let size = (u32::from(mode.size().0), u32::from(mode.size().1));
+        let import_formats = renderer.dmabuf_formats();
+        let formats = scanout_formats(&primary.formats, &import_formats);
+        let rules = if formats.is_empty() {
+            Err("no common LINEAR format".to_string())
+        } else {
+            test_scanout(
+                &device_fd,
+                &gbm,
+                &mut allocator,
+                &gpu_device,
+                size,
+                scanout_codes[0],
+            )
+        };
+        let scanout_ready = rules.is_ok();
+        match &rules {
+            Ok(rules) => println!(
+                "BOARD_DRM_SCANOUT ready=true line_length={} formats={}",
+                rules.line_length,
+                formats
+                    .iter()
+                    .map(|format| format.code.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            Err(reason) => println!("BOARD_DRM_SCANOUT ready=false reason={reason:?}"),
+        }
+        let offer = rules.ok().map(|rules| ScanoutOffer {
+            node,
+            rules,
+            formats,
+        });
+        state
+            .init_dmabuf(dh, import_formats, &gpu_device, gpu_dev_t, offer)
+            .map_err(|error| format!("dmabuf global: {error}"))?;
         let output_mode = smithay::output::Mode {
             size: smithay::utils::Size::from((size.0 as i32, size.1 as i32)),
             refresh: (mode.vrefresh() * 1000) as i32,
@@ -328,7 +365,9 @@ impl DrmBoard {
             pending_flip: None,
             pending_kind: None,
             pending_callbacks: 0,
+            pending_direct: false,
             size,
+            scanout_ready,
             error_layer: ErrorLayer::default(),
         };
         board.log_state();
@@ -422,14 +461,27 @@ impl DrmBoard {
                     rendered.len()
                 );
             }
-            if !rendered.is_empty()
-                && selected
-                    .as_ref()
-                    .is_some_and(|(selected, _, _)| selected == surface)
-            {
+            let is_app = selected
+                .as_ref()
+                .is_some_and(|(selected, _, _)| selected == surface);
+            if !rendered.is_empty() && is_app {
                 app_rendered = true;
             }
-            elements.extend(rendered.into_iter().map(ShellElement::from));
+            let opaque = if is_app && self.scanout_ready {
+                let layers: Vec<_> = rendered
+                    .iter()
+                    .map(|layer| layer.geometry(1.0.into()))
+                    .collect();
+                opaque_layer(&layers, size.into())
+            } else {
+                None
+            };
+            elements.extend(rendered.into_iter().enumerate().map(|(index, inner)| {
+                ShellElement::from(SurfaceElement {
+                    inner,
+                    opaque: opaque == Some(index),
+                })
+            }));
         }
         let kind = if error_shown {
             "ERROR_SCREEN"
@@ -440,14 +492,14 @@ impl DrmBoard {
         };
         // Counts the prints above for the debug tick statistics; no-op unless debug is on.
         state.pacing.add_stdout_lines(surfaces.len() as u64);
+        let flags = if self.scanout_ready {
+            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
+        } else {
+            FrameFlags::empty()
+        };
         let frame = self
             .output
-            .render_frame(
-                &mut self.renderer,
-                &elements,
-                [0.02, 0.0, 0.06, 1.0],
-                FrameFlags::DEFAULT,
-            )
+            .render_frame(&mut self.renderer, &elements, [0.0, 0.0, 0.0, 1.0], flags)
             .map_err(|e| format!("render_frame: {e}"))?;
         state.pacing.on_render(frame.is_empty);
         if frame.is_empty {
@@ -460,10 +512,9 @@ impl DrmBoard {
         if callbacks > 0 && state.pacing.debug_on() {
             state.pacing.on_callbacks_flushed(Instant::now());
         }
+        let direct = matches!(frame.primary_element, PrimaryPlaneElement::Element(_));
         if frame.needs_sync() {
-            if let smithay::backend::drm::compositor::PrimaryPlaneElement::Swapchain(swapchain) =
-                &frame.primary_element
-            {
+            if let PrimaryPlaneElement::Swapchain(swapchain) = &frame.primary_element {
                 let started = Instant::now();
                 swapchain
                     .sync
@@ -489,6 +540,7 @@ impl DrmBoard {
         self.pending_flip = Some(id);
         self.pending_kind = Some(kind);
         self.pending_callbacks = callbacks;
+        self.pending_direct = direct;
         println!(
             "BOARD_DRM_FLIP_QUEUED id={id} kind={kind} elements={} connector={}",
             elements.len(),
@@ -516,7 +568,9 @@ impl DrmBoard {
                 println!("BOARD_DRM_FLIP_COMPLETE id={id} kind={kind} callbacks={callbacks}");
                 if state.pacing.debug_on() {
                     state.pacing.add_stdout_lines(1);
-                    state.pacing.on_flip(Instant::now(), id, kind);
+                    state
+                        .pacing
+                        .on_flip(Instant::now(), id, kind, self.pending_direct);
                 }
                 if kind == "CLIENT_CONTENT" {
                     state.shared.record(format!("client_content_flip:{id}"));
@@ -561,6 +615,54 @@ impl DrmBoard {
             self.connector_name,
             self.card.display()
         );
+    }
+}
+
+/// Check that the display takes a full set of screen-size buffers from the GPU.
+/// Without an IOMMU in front of the display it refuses them.
+fn test_scanout(
+    display: &DrmDeviceFd,
+    display_gbm: &GbmDevice<DrmDeviceFd>,
+    display_allocator: &mut Alloc,
+    gpu_device: &Path,
+    (width, height): (u32, u32),
+    code: Fourcc,
+) -> Result<ScanoutRules, String> {
+    let line_length = display_allocator
+        .create_buffer(width, height, code, &[Modifier::Linear])
+        .map_err(|e| format!("display buffer: {e}"))?
+        .stride();
+    let gpu = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(gpu_device)
+        .map_err(|e| format!("open {}: {e}", gpu_device.display()))?;
+    let gpu = GbmDevice::new(gpu).map_err(|e| format!("GPU GBM device: {e}"))?;
+    let mut gpu = GbmAllocator::new(gpu, GbmBufferFlags::RENDERING);
+    let mut reason = "line length".to_string();
+    let ready = self_test(line_length, || {
+        let mut import = || {
+            let buffer = gpu
+                .create_buffer(width, height, Fourcc::Xrgb8888, &[Modifier::Linear])
+                .map_err(|e| format!("GPU buffer: {e}"))?;
+            if buffer.format().modifier != Modifier::Linear {
+                return Err("GPU buffer is not LINEAR".to_string());
+            }
+            let dmabuf = buffer.export().map_err(|e| format!("export: {e}"))?;
+            let framebuffer = framebuffer_from_dmabuf(display, display_gbm, &dmabuf, true, false)
+                .map_err(|e| format!("framebuffer: {e:?}"))?;
+            let stride = buffer.stride();
+            Ok(((framebuffer, buffer), stride))
+        };
+        import().map_err(|error| reason = error).ok()
+    });
+    if ready {
+        Ok(ScanoutRules {
+            size: (width, height),
+            line_length,
+        })
+    } else {
+        Err(reason)
     }
 }
 
