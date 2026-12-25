@@ -13,7 +13,9 @@ use smithay::backend::session::libseat::{LibSeatSession, LibSeatSessionNotifier}
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{self as smithay_udev, UdevBackend};
 use smithay::reexports::calloop::generic::Generic;
-use smithay::reexports::calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
+use smithay::reexports::calloop::{
+    EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken,
+};
 use smithay::reexports::input as libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::Display;
@@ -92,6 +94,8 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
         albox: AlboxState::new(&display.handle(), shared),
         display,
         drm: None,
+        drm_notifier: None,
+        libinput: None,
         active: sessions.session.is_active(),
         start: Instant::now(),
         card: card.clone(),
@@ -115,8 +119,10 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
         .configure_output(drm.mode_size(), drm.mode_refresh());
     state.flip_id = drm.next_flip_id();
     state.drm = Some(drm);
-    register_drm_notifier(&handle, notifier, state.drm_generation)
-        .map_err(|e| format!("initial drm notifier: {e}"))?;
+    state.drm_notifier = Some(
+        register_drm_notifier(&handle, notifier, state.drm_generation)
+            .map_err(|e| format!("initial drm notifier: {e}"))?,
+    );
 
     state
         .launcher
@@ -133,6 +139,7 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
                 if let Err(error) = state.on_session_activate(&mut session, &card_for_resume) {
                     eprintln!("BOARD_DRM_REACQUIRE_ERROR {error}");
                 }
+                state.resume_input();
             }
         })
         .map_err(|e| format!("session notifier source: {e}"))?;
@@ -142,55 +149,14 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
     libinput_context
         .udev_assign_seat(&seat_name)
         .map_err(|_| "libinput udev seat assignment failed".to_string())?;
-    use libinput::event::EventTrait;
-    // Seat assignment queues device events without waking the libinput fd.
-    // Drain only the queue; calloop will dispatch new input as usual.
-    for event in &mut libinput_context {
-        match event {
-            libinput::Event::Device(libinput::event::DeviceEvent::Added(event)) => {
-                on_device_added(&mut state, event.device());
-            }
-            libinput::Event::Device(libinput::event::DeviceEvent::Removed(event)) => {
-                on_device_removed(&mut state, event.device());
-            }
-            _ => {}
-        }
-    }
+    state.libinput = Some(libinput_context.clone());
+    state.drain_input();
     let input_backend = LibinputInputBackend::new(libinput_context);
     event_loop
         .handle()
         .insert_source(input_backend, |event, _, state| match event {
             InputEvent::Keyboard { event } => {
-                let xkb: u32 = event.key_code().into();
-                let key_state = event.state();
-                let Some(code) = albox_compositor_core::input::xkb_to_evdev(xkb) else {
-                    println!("BOARD_INPUT_KEY_IGNORED xkb={xkb} reason=below-offset");
-                    return;
-                };
-                if !state.active || state.input_devices == 0 {
-                    println!(
-                        "BOARD_INPUT_KEY_IGNORED xkb={xkb} evdev={code} reason=inactive active={} devices={}",
-                        state.active, state.input_devices
-                    );
-                    return;
-                }
-                if state.albox.pacing.debug_on() {
-                    state.albox.pacing.on_key(std::time::Instant::now());
-                }
-                let time = state.start.elapsed().as_millis() as u32;
-                let focused = state.albox.keyboard_focus_is_launcher();
-                let routed = crate::launcher::dispatch_key(&mut state.albox, code, key_state, time);
-                println!(
-                    "BOARD_INPUT_KEY xkb={xkb} evdev={code} state={key_state:?} active={} focused={focused} routed={routed}",
-                    state.active
-                );
-                if routed && matches!(code, 103 | 28 | 1) {
-                    println!(
-                        "BOARD_REMOTE_KEY code={code} state={key_state:?} focused={focused}"
-                    );
-                    state.albox.shared.record(format!("remote_key:{code}"));
-                    state.remote_keys += 1;
-                }
+                on_key(state, &event);
                 // The key may have changed the scene (HOME): send and draw now.
                 state.flush_clients();
                 state.try_render();
@@ -315,6 +281,38 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
     Ok(())
 }
 
+/// Route one key. The caller flushes the clients and renders.
+fn on_key(state: &mut BoardState, event: &impl KeyboardKeyEvent<LibinputInputBackend>) {
+    let xkb: u32 = event.key_code().into();
+    let key_state = event.state();
+    let Some(code) = albox_compositor_core::input::xkb_to_evdev(xkb) else {
+        println!("BOARD_INPUT_KEY_IGNORED xkb={xkb} reason=below-offset");
+        return;
+    };
+    if !state.active || state.input_devices == 0 {
+        println!(
+            "BOARD_INPUT_KEY_IGNORED xkb={xkb} evdev={code} reason=inactive active={} devices={}",
+            state.active, state.input_devices
+        );
+        return;
+    }
+    if state.albox.pacing.debug_on() {
+        state.albox.pacing.on_key(std::time::Instant::now());
+    }
+    let time = state.start.elapsed().as_millis() as u32;
+    let focused = state.albox.keyboard_focus_is_launcher();
+    let routed = crate::launcher::dispatch_key(&mut state.albox, code, key_state, time);
+    println!(
+        "BOARD_INPUT_KEY xkb={xkb} evdev={code} state={key_state:?} active={} focused={focused} routed={routed}",
+        state.active
+    );
+    if routed && matches!(code, 103 | 28 | 1) {
+        println!("BOARD_REMOTE_KEY code={code} state={key_state:?} focused={focused}");
+        state.albox.shared.record(format!("remote_key:{code}"));
+        state.remote_keys += 1;
+    }
+}
+
 fn on_device_added(state: &mut BoardState, device: libinput::Device) {
     use libinput::DeviceCapability;
     let keyboard = device.has_capability(DeviceCapability::Keyboard);
@@ -345,8 +343,8 @@ fn register_drm_notifier(
     handle: &LoopHandle<'static, BoardState>,
     notifier: DrmDeviceNotifier,
     generation: u64,
-) -> Result<(), String> {
-    handle
+) -> Result<RegistrationToken, String> {
+    let token = handle
         .insert_source(notifier, |event, _, state| {
             if !state.active {
                 return;
@@ -372,13 +370,17 @@ fn register_drm_notifier(
         })
         .map_err(|e| format!("drm notifier source: {e}"))?;
     println!("BOARD_DRM_VBLANK_NOTIFIER registered generation={generation}");
-    Ok(())
+    Ok(token)
 }
 
 struct BoardState {
     albox: AlboxState,
     display: Display<AlboxState>,
     drm: Option<DrmBoard>,
+    /// The event source of `drm`; it must go when the board goes.
+    drm_notifier: Option<RegistrationToken>,
+    /// The same context as in the input source, to suspend and resume it.
+    libinput: Option<libinput::Libinput>,
     active: bool,
     start: Instant,
     card: PathBuf,
@@ -450,7 +452,51 @@ impl BoardState {
         self.albox.gate.callbacks_due = false;
     }
 
+    /// Handle events that libinput queued without waking its fd: it does so when
+    /// it opens or closes devices.
+    fn drain_input(&mut self) {
+        use libinput::event::device::DeviceEvent;
+        use libinput::event::keyboard::KeyboardEvent;
+        use libinput::event::EventTrait;
+        let Some(mut context) = self.libinput.clone() else {
+            return;
+        };
+        for event in &mut context {
+            match event {
+                libinput::Event::Device(DeviceEvent::Added(event)) => {
+                    on_device_added(self, event.device());
+                }
+                libinput::Event::Device(DeviceEvent::Removed(event)) => {
+                    on_device_removed(self, event.device());
+                }
+                libinput::Event::Keyboard(KeyboardEvent::Key(event)) => on_key(self, &event),
+                _ => {}
+            }
+        }
+    }
+
+    /// The session took the devices away. libinput does not open them again by
+    /// itself, so close them properly. It releases the keys that are still held.
+    fn suspend_input(&mut self) {
+        if let Some(context) = self.libinput.as_mut() {
+            context.suspend();
+        }
+        self.drain_input();
+    }
+
+    fn resume_input(&mut self) {
+        let Some(context) = self.libinput.as_mut() else {
+            return;
+        };
+        if context.resume().is_err() {
+            eprintln!("BOARD_INPUT_RESUME_ERROR");
+        }
+        self.drain_input();
+    }
+
     fn on_session_pause(&mut self) {
+        // While still active, so that key releases are routed.
+        self.suspend_input();
         self.active = false;
         self.albox.clear_keyboard_focus();
         self.albox.shared.record("seat_pause");
@@ -459,6 +505,10 @@ impl BoardState {
             "BOARD_DRM_VBLANK_NOTIFIER disabled generation={}",
             self.drm_generation
         );
+        // A paused device reports an error for every wake-up of its old source.
+        if let Some(token) = self.drm_notifier.take() {
+            self.handle.remove(token);
+        }
         if let Some(drm) = self.drm.take() {
             self.flip_id = drm.next_flip_id();
             drm.teardown();
@@ -499,7 +549,7 @@ impl BoardState {
         self.albox.gate.mark_dirty();
         self.drm_generation += 1;
         let generation = self.drm_generation;
-        register_drm_notifier(&self.handle, notifier, generation)?;
+        self.drm_notifier = Some(register_drm_notifier(&self.handle, notifier, generation)?);
         self.active = true;
         self.albox.sync_launcher_focus();
         Ok(())

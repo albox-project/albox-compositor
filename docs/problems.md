@@ -166,6 +166,17 @@ Copy this block to the end of the matching area:
 - **Proof:** test `stdout_reports_only_the_first_flips_of_a_kind`. Not checked on
   the board yet.
 
+### Display errors fill the log after a console switch
+
+- **Symptom:** after a switch to a text console and back, `BOARD_DRM_EVENT_ERROR`
+  is logged up to once per frame.
+- **Cause:** Likely: each return opens the display again and adds a new event
+  source, but the source of the old, paused device stayed in the event loop.
+- **Solution:** remove the old event source when the session pauses.
+- **Status:** solved.
+- **Proof:** seen on the board with the old code. The fix is not checked on the
+  board yet.
+
 ### Without a monitor at start, the compositor exits
 
 - **Symptom:** `BOARD_DRM_FATAL no connected HDMI connector`, then exit code 1.
@@ -331,6 +342,18 @@ Copy this block to the end of the matching area:
 - **Status:** solved.
 - **Proof:** test `xkb_remote_codes_map_to_routed_evdev_codes`, and a run with the
   real remote on the board.
+
+### No key works after a switch to a text console and back
+
+- **Symptom:** after `chvt` to another console and back, the picture returns, but
+  every key is ignored until the compositor restarts.
+- **Cause:** the session takes the input devices away during the switch. libinput
+  drops them and opens them again only when it is told to. We never did that.
+- **Solution:** suspend libinput when the session pauses, and resume it when the
+  session is active again.
+- **Status:** solved.
+- **Proof:** seen on the board with the old code. The fix is not checked on the
+  board yet.
 
 ### Input devices are not reported until the first key press
 
