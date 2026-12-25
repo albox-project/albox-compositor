@@ -16,7 +16,6 @@ the GPU at 432 MHz.
 - [The compositor copies every frame before the display shows it](#the-compositor-copies-every-frame-before-the-display-shows-it)
 - [A shared memory client is killed: "Failed to mmap fd"](#a-shared-memory-client-is-killed-failed-to-mmap-fd)
 - [A launcher with two windows can lose the keys](#a-launcher-with-two-windows-can-lose-the-keys)
-- [A keyboard plugged in later does nothing](#a-keyboard-plugged-in-later-does-nothing)
 - [A key held during a focus change shows up in the next client](#a-key-held-during-a-focus-change-shows-up-in-the-next-client)
 - [Only a few keys reach apps](#only-a-few-keys-reach-apps)
 - [The normal build and tests skip the board code](#the-normal-build-and-tests-skip-the-board-code)
@@ -322,8 +321,9 @@ Copy this block to the end of the matching area:
   again.
 - **Solution:** keep the focus. libinput sends the release of every key that the
   device still held before it reports the removal, so no key stays pressed.
-- **Status:** solved. Not checked on the board yet.
-- **Proof:** test `input_device_removal_keeps_the_focus`.
+- **Status:** solved.
+- **Proof:** test `input_device_removal_keeps_the_focus`, and five simulated
+  replugs on the board, one with a key held.
 
 ### A keyboard plugged in later does nothing
 
@@ -334,7 +334,9 @@ Copy this block to the end of the matching area:
   messages.
 - **Solution:** use eudev in the image. Nothing to change here. Without it,
   restart the compositor with the keyboard plugged in.
-- **Status:** open until the image with eudev is checked on the board.
+- **Status:** solved.
+- **Proof:** on the board with eudev, a simulated replug and a keyboard that was
+  absent at start both worked without a restart.
 
 ### The Menu key does nothing in the launcher
 
