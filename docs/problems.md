@@ -13,7 +13,6 @@ the GPU at 432 MHz.
 - [If the flip event never arrives, the screen freezes](#if-the-flip-event-never-arrives-the-screen-freezes)
 - [Without a monitor at start, the compositor exits](#without-a-monitor-at-start-the-compositor-exits)
 - [A new monitor does not get its own mode](#a-new-monitor-does-not-get-its-own-mode)
-- [The compositor copies every frame before the display shows it](#the-compositor-copies-every-frame-before-the-display-shows-it)
 - [A shared memory client is killed: "Failed to mmap fd"](#a-shared-memory-client-is-killed-failed-to-mmap-fd)
 - [A launcher with two windows can lose the keys](#a-launcher-with-two-windows-can-lose-the-keys)
 - [A key held during a focus change shows up in the next client](#a-key-held-during-a-focus-change-shows-up-in-the-next-client)
@@ -187,15 +186,16 @@ Copy this block to the end of the matching area:
   prefer LINEAR, and a fullscreen app's buffer goes straight to the display if it
   has the exact size and line length of the compositor's own buffers. All other
   buffers are copied as before, in the same frame. The app in front then counts as
-  opaque, so the launcher does not show through it. The device tree with the IOMMU
-  is still missing in the image. On its own, the IOMMU made an animation about 5%
-  slower, because of its prefetch for the display, so it waits for that fix.
-- **Status:** open. Not tried on the board with both parts.
+  opaque, so the launcher does not show through it. This needs a kernel with the
+  IOMMU on for the display. Without it, every frame is copied as before.
+- **Status:** solved, with that kernel.
 - **Proof:** a scanout import test on the board. Panfrost buffers were accepted
   0 of 4 times without the IOMMU and 4 of 4 times with it. A 10-minute animation,
   compositor restarts and an HDMI unplug ran with the IOMMU and no page faults.
-  The tests in `scanout.rs` check the rules. On the board, `direct` in
-  `COMPOSITOR_PRESENT_STATS` counts the frames shown without a copy.
+  With both parts, on the same kernel at 3440x1440 and 100 Hz, kmscube went from 26
+  to 58.8 frames per second (3 runs each). Every frame was direct (`direct` in
+  `COMPOSITOR_PRESENT_STATS`), and the compositor used no GPU time. The tests in
+  `scanout.rs` check the rules.
 
 ## Windows and surfaces
 
@@ -228,8 +228,8 @@ Copy this block to the end of the matching area:
   fullscreen, with the output size, and again when the mode changes. Other clients
   still choose their own size.
 - **Status:** solved.
-- **Proof:** test `labelled_app_is_configured_fullscreen_at_output_size`. Not
-  checked on the board yet.
+- **Proof:** test `labelled_app_is_configured_fullscreen_at_output_size`. On the
+  board, the test client got 3440x1440.
 
 ### After Home, the app still covers the launcher
 
