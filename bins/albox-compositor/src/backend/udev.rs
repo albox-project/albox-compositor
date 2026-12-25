@@ -338,11 +338,7 @@ fn on_device_removed(state: &mut BoardState, device: libinput::Device) {
     if device.has_capability(DeviceCapability::Keyboard) {
         state.input_devices = state.input_devices.saturating_sub(1);
     }
-    state.albox.clear_keyboard_focus();
-    state
-        .albox
-        .shared
-        .record(format!("input_removed:{}", device.name()));
+    state.albox.input_device_removed(device.name());
 }
 
 fn register_drm_notifier(

@@ -657,6 +657,12 @@ impl AlboxState {
         self.focus_foreground();
     }
 
+    /// The focus stays: libinput has already released the keys this device held,
+    /// and the next key may come from another device or after a replug.
+    pub fn input_device_removed(&mut self, name: &str) {
+        self.shared.record(format!("input_removed:{name}"));
+    }
+
     pub fn focus_foreground(&mut self) {
         if self.host_focus_gate == Some(false) || self.error.is_some() {
             self.clear_keyboard_focus_why("gate_or_error");

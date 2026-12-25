@@ -1306,6 +1306,41 @@ fn kiosk_two_apps_home_exit_foreground_and_keys() {
 }
 
 #[test]
+fn input_device_removal_keeps_the_focus() {
+    let mut h = Harness::new("albox-input-removal");
+    h.trust_next(true);
+    let mut launcher = SurfaceClient::connect(&mut h);
+    launcher.init_surfaces(&mut h, "launcher");
+    h.label_next("one");
+    let mut one = SurfaceClient::connect(&mut h);
+    one.init_surfaces(&mut h, "one");
+    for _ in 0..25 {
+        launcher.dispatch(&mut h);
+        one.dispatch(&mut h);
+    }
+    h.state.activate_app("one").unwrap();
+    dispatch_evdev_key(&mut h.state, EVDEV_RIGHT, KeyState::Pressed, 100);
+    // libinput sends the release of a held key, then the removal.
+    dispatch_evdev_key(&mut h.state, EVDEV_RIGHT, KeyState::Released, 101);
+    h.state.input_device_removed("keyboard");
+    assert!(h.state.keyboard_focus_is_foreground());
+    press_release(&mut h.state, &[], EVDEV_DOWN);
+    for _ in 0..15 {
+        one.dispatch(&mut h);
+    }
+    let keys: Vec<(u32, u32)> = one
+        .observed
+        .lock()
+        .unwrap()
+        .keys
+        .iter()
+        .map(|(key, pressed, _)| (*key, *pressed))
+        .collect();
+    let (right, down) = (one.key(EVDEV_RIGHT), one.key(EVDEV_DOWN));
+    assert_eq!(keys, [(right, 1), (right, 0), (down, 1), (down, 0)]);
+}
+
+#[test]
 fn kiosk_unmapped_launcher_no_fallback_keys() {
     let mut h = Harness::new("albox-unmapped-launcher");
     h.trust_next(true);
