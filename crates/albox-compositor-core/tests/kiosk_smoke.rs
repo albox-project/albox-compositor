@@ -1279,8 +1279,19 @@ fn kiosk_two_apps_home_exit_foreground_and_keys() {
     let home = |state: &mut AlboxState, key_state| {
         dispatch_evdev_key(state, EVDEV_HOME, key_state, 100);
     };
-    // The Home press+release above switched from app "one".
-    assert_eq!(homes!(), [none(), none(), none()], "from app");
+    // The Home press+release above switched from app "one" and reached the launcher.
+    assert_eq!(homes!(), [once(), none(), none()], "from app");
+    h.state.activate_app("one").unwrap();
+    home(&mut h.state, KeyState::Pressed);
+    assert!(h.state.keyboard_focus_is_launcher());
+    h.state.activate_app("two").unwrap();
+    home(&mut h.state, KeyState::Released);
+    assert_eq!(
+        homes!(),
+        [once(), none(), none()],
+        "from app, app switch while held"
+    );
+    h.state.select_launcher();
     press_release(&mut h.state, &[], EVDEV_HOME);
     assert_eq!(homes!(), [once(), none(), none()], "on launcher");
 
@@ -1317,7 +1328,7 @@ fn kiosk_two_apps_home_exit_foreground_and_keys() {
     );
     assert!(h.state.keyboard_focus_is_launcher());
     press_release(&mut h.state, &[], EVDEV_HOME);
-    assert_eq!(homes!(), [none(), none(), none()], "launcher behind app");
+    assert_eq!(homes!(), [once(), none(), none()], "launcher behind app");
     assert_eq!(h.state.mapped_surfaces().len(), 1);
 
     h.state.activate_app("two").unwrap();
@@ -1658,7 +1669,7 @@ fn scene_change_marks_dirty() {
     dispatch_evdev_key(&mut h.state, EVDEV_HOME, KeyState::Pressed, 100);
     assert_eq!(renders_now(&mut h.state), 1, "Home from app");
     dispatch_evdev_key(&mut h.state, EVDEV_HOME, KeyState::Released, 110);
-    assert_eq!(renders_now(&mut h.state), 0, "swallowed release");
+    assert_eq!(renders_now(&mut h.state), 0, "forwarded release");
     key_sequence(&mut h.state, &[EVDEV_HOME]);
     assert_eq!(renders_now(&mut h.state), 0, "forwarded Home");
     h.state.activate_app("one").unwrap();
@@ -1802,8 +1813,8 @@ fn pending_activation_shows_the_app_when_its_window_appears() {
     settle(&mut h, &mut app);
     settle(&mut h, &mut launcher);
     assert!(launcher_only(&h));
-    assert_eq!(take_home(&app), (vec![], 0));
-    assert_eq!(take_home(&launcher), (vec![], 0));
+    assert_eq!(take_home(&app), (vec![], 0), "Home from the app");
+    assert_eq!(take_home(&launcher), (vec![1, 0], 0), "Home from the app");
 }
 
 #[test]

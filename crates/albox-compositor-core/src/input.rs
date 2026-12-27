@@ -156,13 +156,26 @@ fn route_evdev_key(
             return (true, "home_release");
         }
         state.cancel_pending_activation();
-        if state.keyboard_focus_is_launcher() && state.keyboard_focus_is_foreground() {
-            state.home_forwarded = Some(time_msec);
-            forward_key(state, code, key_state, time_msec);
-            return (true, "forwarded");
+        // Home always ends at the launcher: when an app (or nothing) is in front,
+        // bring the launcher forward first, then give it the press as if it had
+        // been in front. The app gets neither the press nor the release.
+        let switched = !launcher_in_front(state);
+        if switched {
+            state.select_launcher();
+            if !launcher_in_front(state) {
+                return (true, "home");
+            }
         }
-        state.select_launcher();
-        return (true, "home");
+        state.home_forwarded = Some(time_msec);
+        forward_key(state, code, key_state, time_msec);
+        return (
+            true,
+            if switched {
+                "home_forwarded"
+            } else {
+                "forwarded"
+            },
+        );
     }
     if !is_routed_key(code) {
         return (false, "unrouted_key");
@@ -188,6 +201,11 @@ fn forward_key(state: &mut AlboxState, code: u32, key_state: KeyState, time_msec
         time_msec,
         |_, _, _| FilterResult::Forward,
     );
+}
+
+/// The launcher has the keyboard focus and is the window in front.
+fn launcher_in_front(state: &AlboxState) -> bool {
+    state.keyboard_focus_is_launcher() && state.keyboard_focus_is_foreground()
 }
 
 /// Releases a Home press that the launcher received, at `time_msec` or else at the

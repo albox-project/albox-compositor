@@ -408,10 +408,23 @@ Copy this block to the end of the matching area:
 - **Symptom:** Home does nothing while the launcher is in front.
 - **Cause:** the compositor always kept Home for itself.
 - **Solution:** send Home to the launcher when it is in front and has the focus.
-  From an app, Home still returns to the launcher and no client sees it. A held
-  Home is released before the focus moves (275452e).
+  From an app, Home only brought the launcher to the front; see the next entry.
+  A held Home is released before the focus moves (275452e).
 - **Status:** solved. Not checked on the board yet.
 - **Proof:** test `kiosk_two_apps_home_exit_foreground_and_keys`.
+
+### Home from an app shows the launcher as it was left
+
+- **Symptom:** Home from an app shows the launcher's grid, side menu or media
+  controls as they were when the app started, not the launcher's Home.
+- **Cause:** Home from an app only brought the launcher to the front. The key
+  reached no client, so the launcher never ran its own Home action.
+- **Solution:** after the switch, send the Home press to the launcher, and later
+  its release, as when the launcher is in front. The app gets neither. The
+  launcher's earlier screen still shows until the launcher draws its next frame.
+- **Status:** solved.
+- **Proof:** test `kiosk_two_apps_home_exit_foreground_and_keys` ("from app",
+  "launcher behind app").
 
 ### The launcher loses the keyboard focus and gets it back for no reason
 
