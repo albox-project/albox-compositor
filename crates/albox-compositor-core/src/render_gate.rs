@@ -27,10 +27,9 @@ pub trait RenderTarget {
 }
 
 /// What is on screen apart from the buffer contents. Changes without a commit
-/// (error screen, app switch, client gone) show up here.
+/// (app switch, client gone) show up here.
 #[derive(Debug, PartialEq)]
 struct SceneKey {
-    error: Option<String>,
     size: (i32, i32),
     surfaces: Vec<ObjectId>,
 }
@@ -49,7 +48,6 @@ impl SceneKey {
         }
         let size = state.output_logical_size();
         Self {
-            error: state.error_text().map(str::to_owned),
             size: (size.w, size.h),
             surfaces,
         }

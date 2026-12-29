@@ -26,7 +26,7 @@ use smithay::reexports::drm::control::{Device as DrmControlDevice, ModeTypeFlags
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::utils::DeviceFd;
 
-use super::shell_element::{ErrorLayer, ShellElement, SurfaceElement};
+use super::shell_element::{ShellElement, SurfaceElement};
 
 type Alloc = GbmAllocator<DrmDeviceFd>;
 type Exporter = GbmFramebufferExporter<DrmDeviceFd>;
@@ -66,7 +66,6 @@ pub struct DrmBoard {
     size: (u32, u32),
     /// The display takes GPU buffers, so a fullscreen app can skip the copy.
     scanout_ready: bool,
-    error_layer: ErrorLayer,
 }
 
 impl DrmBoard {
@@ -374,7 +373,6 @@ impl DrmBoard {
             flip_log: FlipLog::default(),
             size,
             scanout_ready,
-            error_layer: ErrorLayer::default(),
         };
         board.log_state();
         Ok((board, notifier))
@@ -445,9 +443,7 @@ impl DrmBoard {
         }
         let surfaces = state.mapped_surfaces();
         let size = (self.size.0 as i32, self.size.1 as i32);
-        let error = self.error_layer.elements(&mut self.renderer, state, size);
-        let error_shown = error.is_some();
-        let mut elements: Vec<ShellElement> = error.unwrap_or_default();
+        let mut elements: Vec<ShellElement> = Vec::new();
         let selected = state.selected_app_snapshot();
         let mut app_rendered = false;
         for surface in &surfaces {
@@ -489,9 +485,7 @@ impl DrmBoard {
                 })
             }));
         }
-        let kind = if error_shown {
-            "ERROR_SCREEN"
-        } else if elements.is_empty() {
+        let kind = if elements.is_empty() {
             "CLEAR_ONLY"
         } else {
             "CLIENT_CONTENT"
@@ -538,7 +532,7 @@ impl DrmBoard {
             state.queue_app_flip(id, app_rendered, false);
             return Err(format!("queue_frame id={id}: {error}"));
         }
-        state.queue_app_flip(id, !error_shown && app_rendered, true);
+        state.queue_app_flip(id, app_rendered, true);
         if state.pacing.debug_on() {
             state.pacing.on_queue(Instant::now());
             state.pacing.add_stdout_lines(1);

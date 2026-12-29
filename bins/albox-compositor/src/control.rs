@@ -247,24 +247,6 @@ impl Control {
                     .conn
                     .reply_error(msg.id, &msg.op, "bad_request", "invalid label"),
             },
-            "show_error" => match msg.payload.get("reason").and_then(Value::as_str) {
-                Some(reason) => {
-                    state.show_error(reason);
-                    println!("CONTROL_SHOW_ERROR reason={reason}");
-                    session.conn.reply(msg.id, &msg.op, json!({}), None)
-                }
-                None => session.conn.reply_error(
-                    msg.id,
-                    &msg.op,
-                    "bad_request",
-                    "reason must be a string",
-                ),
-            },
-            "clear_error" => {
-                state.clear_error();
-                println!("CONTROL_CLEAR_ERROR");
-                session.conn.reply(msg.id, &msg.op, json!({}), None)
-            }
             _ => session
                 .conn
                 .reply_error(msg.id, &msg.op, "unknown_op", "unknown op"),
@@ -614,48 +596,6 @@ mod tests {
         assert!(again && app, "launcher accepted after reconnect");
         assert!(closed(old), "old minted client connection is closed");
         println!("CONTROL_DISCONNECT_RESETS PASS");
-    }
-
-    #[test]
-    fn error_screen_no_client() {
-        let mut rig = rig(my_uid());
-        let reason = format!("<b>x</b>\x1b[31m\n{}", "é".repeat(300));
-        let (bad, ok) = rig.run(move |path| {
-            let mut c = connect(&path);
-            epoch_of(&mut c);
-            let bad = c.request("show_error", json!({ "reason": 7 })).unwrap();
-            let ok = c
-                .request("show_error", json!({ "reason": reason }))
-                .unwrap();
-            (
-                bad.message.payload["code"].as_str().map(str::to_owned),
-                ok.message.payload,
-            )
-        });
-        assert_eq!(bad.as_deref(), Some("bad_request"));
-        assert_eq!(ok, json!({}));
-        // No Wayland client exists at all: the compositor owns the screen.
-        assert!(rig.state.mapped_surfaces().is_empty());
-        let text = rig.state.error_text().expect("error shown").to_owned();
-        assert!(
-            text.starts_with("<b>x</b>\\x1b[31m\\x0a\\xc3\\xa9"),
-            "{text}"
-        );
-        assert!(text.len() <= albox_compositor_core::error_screen::MAX_REASON_BYTES);
-        assert!(text.bytes().all(|b| (0x20..=0x7e).contains(&b)));
-        let px = albox_compositor_core::error_screen::render_argb(&text, 320, 240);
-        assert!(
-            px.chunks_exact(4).any(|p| p[..3] == [0xff; 3]),
-            "text drawn"
-        );
-
-        rig.run(|path| {
-            let mut c = connect(&path);
-            epoch_of(&mut c);
-            c.request("clear_error", json!({})).unwrap();
-        });
-        assert!(rig.state.error_text().is_none());
-        println!("ERROR_SCREEN_NO_CLIENT PASS");
     }
 
     #[test]

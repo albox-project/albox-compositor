@@ -523,7 +523,8 @@ Copy this block to the end of the matching area:
   libraries that CI does not have.
 - **Solution:** run `cargo check --features drm` against the board's sysroot, or
   build the Yocto recipe. Keep logic that needs tests in
-  `albox-compositor-core`. See [ci.md](ci.md).
+  `albox-compositor-core`. See [ci.md](ci.md). For a check-only pass without a
+  sysroot, create a stub `libseat.pc` and pass it via `PKG_CONFIG_PATH`.
 - **Status:** open.
 
 ### The first CI runs failed
@@ -555,6 +556,17 @@ Copy this block to the end of the matching area:
 - **Solution:** move `flip_tests` to the end of the file. Keep test modules last.
 - **Status:** solved.
 - **Proof:** the three CI commands pass with Rust 1.101.
+
+### `host` feature fails to compile in `winit.rs`
+
+- **Symptom:** `cargo check --locked -p albox-compositor --features host` fails
+  with `E0277` (`ShellElement: From<WaylandSurfaceRenderElement<GlesRenderer>>`).
+- **Cause:** `3fc3d97d` wrapped `WaylandSurfaceRenderElement` in `SurfaceElement`
+  for direct scanout without updating `winit.rs`.
+- **Solution:** wrap each rendered element with
+  `SurfaceElement { inner, opaque: false }` in `winit.rs`.
+- **Status:** solved.
+- **Proof:** `cargo check --locked -p albox-compositor --features host`.
 
 ## Tests
 

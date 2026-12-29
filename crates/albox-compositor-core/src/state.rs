@@ -218,8 +218,6 @@ pub struct AlboxState {
     pub stop_requested: bool,
     /// Time of a Home press the launcher received and whose release it has not seen.
     pub(crate) home_forwarded: Option<u32>,
-    /// Escaped reason of the compositor-owned error screen, when shown.
-    error: Option<String>,
     client_labels: std::collections::HashMap<ClientId, String>,
     foreground: Option<(WlSurface, String, u64)>,
     activation_epoch: u64,
@@ -305,7 +303,6 @@ impl AlboxState {
             recovery: None,
             stop_requested: false,
             home_forwarded: None,
-            error: None,
             client_labels: std::collections::HashMap::new(),
             foreground: None,
             activation_epoch: 0,
@@ -644,7 +641,7 @@ impl AlboxState {
     /// discards the rendered snapshot, rather than treating rendering as a flip.
     pub fn queue_app_flip(&mut self, id: u64, app_rendered: bool, queued: bool) {
         self.app_flip.cancel();
-        if queued && app_rendered && self.error.is_none() && self.host_focus_gate != Some(false) {
+        if queued && app_rendered && self.host_focus_gate != Some(false) {
             let snapshot = self
                 .selected_app_snapshot()
                 .map(|(surface, _, epoch)| (surface, epoch));
@@ -666,14 +663,13 @@ impl AlboxState {
 
     fn invalidate_app_frame(&mut self) {
         // Interruptions invalidate the queued flip, not the activation. In
-        // particular, an app already presented before an error or focus loss
+        // particular, an app already presented before focus loss
         // must not acquire another first-frame marker after recovery.
         self.app_flip.cancel();
     }
 
     pub fn app_presented(&mut self, surface: &WlSurface, epoch: u64) {
-        if self.error.is_none()
-            && self.host_focus_gate != Some(false)
+        if self.host_focus_gate != Some(false)
             && self.presented_epoch != Some(epoch)
             && self
                 .selected_app_snapshot()
@@ -705,8 +701,8 @@ impl AlboxState {
     }
 
     pub fn focus_foreground(&mut self) {
-        if self.host_focus_gate == Some(false) || self.error.is_some() {
-            self.clear_keyboard_focus_why("gate_or_error");
+        if self.host_focus_gate == Some(false) {
+            self.clear_keyboard_focus_why("host_focus_gate");
             return;
         }
         let target = self
@@ -756,7 +752,7 @@ impl AlboxState {
     }
 
     pub fn keyboard_focus_is_foreground(&self) -> bool {
-        if self.error.is_some() || self.host_focus_gate == Some(false) {
+        if self.host_focus_gate == Some(false) {
             return false;
         }
         let focus = self.seat.keyboard().current_focus();
@@ -820,33 +816,10 @@ impl AlboxState {
             .unwrap_or(false)
     }
 
-    /// Show the full-screen error screen (no client needed). The reason is
-    /// escaped and capped; keyboard focus is dropped while it is up.
-    pub fn show_error(&mut self, reason: &str) {
-        self.invalidate_app_frame();
-        self.error = Some(crate::error_screen::escape_reason(reason));
-        self.clear_keyboard_focus();
-        self.shared.record("error_shown");
-    }
-
-    pub fn clear_error(&mut self) {
-        if self.error.take().is_some() {
-            self.shared.record("error_cleared");
-            self.focus_foreground();
-        }
-    }
-
-    pub fn error_text(&self) -> Option<&str> {
-        self.error.as_deref()
-    }
-
-    /// Surfaces to draw, topmost first. The error screen hides everything. In
+    /// Surfaces to draw, topmost first. In
     /// kiosk mode the launcher is the bottom layer and windows of labelled app
     /// clients sit above it; without labels (PoC) only the launcher shows.
     pub fn mapped_surfaces(&self) -> Vec<WlSurface> {
-        if self.error.is_some() {
-            return Vec::new();
-        }
         if !self.kiosk_mode {
             return self.mapped.clone();
         }

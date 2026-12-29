@@ -1,4 +1,3 @@
-pub mod error_screen;
 pub mod input;
 pub mod pacing;
 pub mod protocols;

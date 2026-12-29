@@ -25,7 +25,7 @@ Implemented in `bins/albox-compositor/src/control.rs`; backend wiring is a later
   Home always ends at the launcher. When an app is in front, Home first
   brings the launcher to the front and gives it the keyboard focus, then sends it
   the press; the release follows. The app gets neither. With no launcher to focus
-  (none mapped, error screen, host focus lost) no client gets Home. Physical M
+  (none mapped, host focus lost) no client gets Home. Physical M
   (evdev 50)
   goes only to a focused launcher. D-pad, Enter and Back go to the focused foreground window.
   `CONTROL_APP_FOCUS label=<id>` denotes a real seat transition;
@@ -33,19 +33,15 @@ Implemented in `bins/albox-compositor/src/control.rs`; backend wiring is a later
   frame containing that activation, not a mint or a frame callback.
 - When the control connection closes, every minted client is disconnected, the
   launcher slot is freed, and the compositor waits for control again.
-- `show_error{reason}` shows a full-screen plain error drawn by the compositor itself (no
-  client needed; embedded 5x7 bitmap font). The reason is escaped to printable ASCII
-  (`\xNN` for other bytes, backslash doubled) and capped at 200 bytes. While it is up no
-  client surface is drawn or given frame callbacks and keyboard focus is dropped.
-  `clear_error` removes it and restores the mapped foreground focus. The error survives a control
-  disconnect; the dispatcher clears it. A non-string reason gets `bad_request`.
+- When no client is mapped, only the backend clear colour is shown: solid black on DRM
+  (`CLEAR_ONLY`) and dark purple on winit.
 - In kiosk mode only the selected mapped app is drawn above the mapped trusted
   launcher; Home from an app hides it, restores launcher-only display and then sends
   Home to the launcher. Without labels
   (PoC mode) nothing changes.
 
 Host tests print `CONTROL_READY_EPOCH PASS`, `MANAGED_LABEL_DENY PASS` and
-`CONTROL_DISCONNECT_RESETS PASS`, `ERROR_SCREEN_NO_CLIENT PASS` and
+`CONTROL_DISCONNECT_RESETS PASS` and
 `LAUNCHER_LABEL_FOCUS PASS` (`cargo test --workspace --locked -- --nocapture`).
 The foreign-uid case configures a control uid that differs from the test's own uid.
 

@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::shell_element::{ErrorLayer, ShellElement};
+use super::shell_element::{ShellElement, SurfaceElement};
 use crate::control::Control;
 use crate::launcher::{self, Config, Supervisor, SOCKET_NAME, TERMINATE};
 use albox_compositor_core::{AlboxState, ClientState, RuntimeDir, SharedState};
@@ -89,7 +89,6 @@ pub fn run(config: Config) {
     supervisor.tick(&mut display.handle(), &mut state);
 
     let mut clients = Vec::new();
-    let mut error_layer = ErrorLayer::default();
     let mut render_pending = true;
     let mut last_frame = Instant::now() - Duration::from_secs(1);
     loop {
@@ -190,14 +189,8 @@ pub fn run(config: Config) {
             let size = backend.window_size();
             let damage = Rectangle::from_size(size);
             let app_snapshot = state.selected_app_snapshot();
-            let (submitted, app_rendered) = render_and_submit(
-                &mut backend,
-                &surfaces,
-                &state,
-                &mut error_layer,
-                size,
-                damage,
-            );
+            let (submitted, app_rendered) =
+                render_and_submit(&mut backend, &surfaces, &state, size, damage);
             if submitted {
                 if app_rendered {
                     if let Some((surface, _, epoch)) = app_snapshot {
@@ -249,7 +242,6 @@ fn render_and_submit(
     backend: &mut winit::WinitGraphicsBackend<GlesRenderer>,
     surfaces: &[WlSurface],
     state: &AlboxState,
-    error_layer: &mut ErrorLayer,
     size: Size<i32, Physical>,
     damage: Rectangle<i32, Physical>,
 ) -> (bool, bool) {
@@ -260,30 +252,31 @@ fn render_and_submit(
         use smithay::backend::renderer::{Color32F, Frame, Renderer};
         let mut app_rendered = false;
         let selected = state.selected_app_snapshot();
-        let elements: Vec<ShellElement> =
-            match error_layer.elements(renderer, state, (size.w, size.h)) {
-                Some(error) => error,
-                None => surfaces
-                    .iter()
-                    .flat_map(|surface| {
-                        let rendered = render_elements_from_surface_tree::<
-                            _,
-                            WaylandSurfaceRenderElement<GlesRenderer>,
-                        >(
-                            renderer, surface, (0, 0), 1.0, 1.0, Kind::Unspecified
-                        );
-                        if !rendered.is_empty()
-                            && selected
-                                .as_ref()
-                                .is_some_and(|(selected, _, _)| selected == surface)
-                        {
-                            app_rendered = true;
-                        }
-                        rendered
-                    })
-                    .map(ShellElement::from)
-                    .collect(),
-            };
+        let elements: Vec<ShellElement> = surfaces
+            .iter()
+            .flat_map(|surface| {
+                let rendered = render_elements_from_surface_tree::<
+                    _,
+                    WaylandSurfaceRenderElement<GlesRenderer>,
+                >(
+                    renderer, surface, (0, 0), 1.0, 1.0, Kind::Unspecified
+                );
+                if !rendered.is_empty()
+                    && selected
+                        .as_ref()
+                        .is_some_and(|(selected, _, _)| selected == surface)
+                {
+                    app_rendered = true;
+                }
+                rendered
+            })
+            .map(|inner| {
+                ShellElement::from(SurfaceElement {
+                    inner,
+                    opaque: false,
+                })
+            })
+            .collect();
         let Ok(mut frame) = renderer.render(
             &mut framebuffer,
             size,

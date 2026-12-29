@@ -368,7 +368,6 @@ impl<S: PacingSink> Pacing<S> {
         }
         self.kind = match kind {
             "CLIENT_CONTENT" => "client_content",
-            "ERROR_SCREEN" => "error_screen",
             _ => "clear_only",
         };
         let dt = self
@@ -546,7 +545,7 @@ mod tests {
         assert_eq!(count("CLIENT_CONTENT", false), 0, "same animation");
         assert_eq!(count("CLIENT_CONTENT", true), 1000, "debug log on");
         assert_eq!(count("CLIENT_CONTENT", false), 0, "debug log off again");
-        assert_eq!(count("ERROR_SCREEN", false), 8, "a new kind is reported");
+        assert_eq!(count("CLEAR_ONLY", false), 8, "a new kind is reported");
     }
 
     #[test]

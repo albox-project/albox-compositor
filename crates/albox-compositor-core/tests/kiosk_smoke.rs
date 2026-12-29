@@ -940,7 +940,7 @@ fn labelled_app_is_configured_fullscreen_at_output_size() {
 }
 
 #[test]
-fn kiosk_layers_labelled_apps_above_launcher_and_error_hides_all() {
+fn kiosk_layers_labelled_apps_above_launcher() {
     let mut harness = Harness::new("albox-host-layers-test");
 
     harness.trust_next(true);
@@ -970,10 +970,6 @@ fn kiosk_layers_labelled_apps_above_launcher_and_error_hides_all() {
     assert_eq!(shown.len(), 2);
     assert!(!harness.state.shell.is_launcher_surface(&shown[0]));
     assert!(harness.state.shell.is_launcher_surface(&shown[1]));
-    harness.state.show_error("boom");
-    assert!(harness.state.mapped_surfaces().is_empty());
-    harness.state.clear_error();
-    assert_eq!(harness.state.mapped_surfaces().len(), 2);
     harness.state.select_launcher();
     assert_eq!(harness.state.mapped_surfaces().len(), 1);
     println!("KIOSK_APP_LAYERING PASS");
@@ -1046,18 +1042,6 @@ fn control_activate_exact_mapped_app() {
             .any(|e| e.starts_with("CONTROL_APP_PRESENTED")),
         "launcher-only frame must not present"
     );
-    h.state.queue_app_flip(6, true, true);
-    h.state.show_error("interruption");
-    h.state.clear_error();
-    h.state.complete_app_flip(6, true);
-    assert!(
-        !h.state
-            .shared
-            .events()
-            .iter()
-            .any(|e| e.starts_with("CONTROL_APP_PRESENTED")),
-        "error/clear must cancel pending flip"
-    );
     h.state.queue_app_flip(7, true, true);
     h.state.set_host_focus_gate(Some(false));
     h.state.set_host_focus_gate(Some(true));
@@ -1105,10 +1089,6 @@ fn control_activate_exact_mapped_app() {
             .count(),
         1
     );
-    h.state.show_error("after-first-frame");
-    h.state.clear_error();
-    h.state.queue_app_flip(10, true, true);
-    h.state.complete_app_flip(10, true);
     h.state.set_host_focus_gate(Some(false));
     h.state.set_host_focus_gate(Some(true));
     h.state.queue_app_flip(11, true, true);
@@ -1300,23 +1280,27 @@ fn kiosk_two_apps_home_exit_foreground_and_keys() {
     home(&mut h.state, KeyState::Released);
     assert_eq!(homes!(), [once(), none(), none()], "app switch while held");
 
-    h.state.show_error("boom");
+    h.state.set_host_focus_gate(Some(false));
     home(&mut h.state, KeyState::Pressed);
-    h.state.clear_error();
+    h.state.set_host_focus_gate(Some(true));
     home(&mut h.state, KeyState::Released);
     assert!(h.state.keyboard_focus_is_launcher());
     assert_eq!(
         homes!(),
         [none(), none(), none()],
-        "pressed on error screen"
+        "pressed while host focus lost"
     );
 
     home(&mut h.state, KeyState::Pressed);
-    h.state.show_error("boom");
-    h.state.clear_error();
+    h.state.set_host_focus_gate(Some(false));
+    h.state.set_host_focus_gate(Some(true));
     home(&mut h.state, KeyState::Released);
     assert!(h.state.keyboard_focus_is_launcher());
-    assert_eq!(homes!(), [once(), none(), none()], "error while held");
+    assert_eq!(
+        homes!(),
+        [once(), none(), none()],
+        "host focus lost while held"
+    );
 
     h.state.activate_app("one").unwrap();
     let launcher_surface = h.state.mapped_surfaces()[1].clone();
@@ -1408,7 +1392,7 @@ fn kiosk_unmapped_launcher_no_fallback_keys() {
 }
 
 #[test]
-fn kiosk_recovery_chord_and_error_intercept_app() {
+fn kiosk_recovery_chord_intercepts_app() {
     let (mut h, mut launcher, _flag, _dir) =
         recovery_harness("albox-app-recovery", "ctrl+alt+shift+esc");
     h.label_next("one");
@@ -1419,16 +1403,6 @@ fn kiosk_recovery_chord_and_error_intercept_app() {
         launcher.dispatch(&mut h);
     }
     h.state.activate_app("one").unwrap();
-    h.state.show_error("error");
-    assert!(!h.state.keyboard_focus_is_foreground());
-    assert!(h.state.mapped_surfaces().is_empty());
-    assert!(!dispatch_evdev_key(
-        &mut h.state,
-        EVDEV_ENTER,
-        KeyState::Pressed,
-        1
-    ));
-    h.state.clear_error();
     assert!(h.state.keyboard_focus_is_foreground());
     press_release(&mut h.state, &[CTRL, ALT, SHIFT], EVDEV_BACK);
     for _ in 0..10 {
@@ -1603,13 +1577,10 @@ fn commit_on_a_clean_gate_renders_once() {
 }
 
 #[test]
-fn error_and_output_size_changes_render_with_nothing_mapped() {
+fn output_size_change_renders_with_nothing_mapped() {
     let mut h = Harness::new("albox-scene-empty");
     assert_eq!(renders_now(&mut h.state), 1);
     assert_eq!(renders_now(&mut h.state), 0, "drained");
-
-    h.state.show_error("boom");
-    assert_eq!(renders_now(&mut h.state), 1, "show_error");
 
     let mode = Mode {
         size: (320, 240).into(),
@@ -1655,10 +1626,6 @@ fn scene_change_marks_dirty() {
     assert_eq!(renders_now(&mut h.state), 1);
     assert_eq!(renders_now(&mut h.state), 0, "idle");
 
-    h.state.show_error("boom");
-    assert_eq!(renders_now(&mut h.state), 1, "show_error");
-    h.state.clear_error();
-    assert_eq!(renders_now(&mut h.state), 1, "clear_error");
     h.state.activate_app("one").unwrap();
     assert_eq!(renders_now(&mut h.state), 1, "activate_app");
     h.state.select_launcher();
