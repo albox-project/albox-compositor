@@ -10,7 +10,7 @@ bridge.
 
 - `crates/albox-compositor-core`: Smithay state and protocol handlers.
 - `bins/albox-compositor`: host-only winit backend. Requires `--features host`.
-- `tests`: headless protocol test and host smoke client/script.
+- `tests`: headless protocol test and xdg client.
 
 The working branch is `main`; task work lands as one reviewed commit on a task branch.
 The repository is Unlicensed (public domain); each manifest declares `license = "Unlicense"`.
@@ -43,13 +43,10 @@ does not build Yocto and does not modify that tree.
 
 ## Runtime directory and socket
 
-`RuntimeDir::prepare()` uses `XDG_RUNTIME_DIR` only when it exists, is owned by the current
-uid, and is mode 0700. Otherwise it creates a private 0700 directory under the system temp
-dir and owns it. The compositor binds `albox-compositor-0` inside that directory and
-refuses to start if the socket path already exists. It never unlinks a foreign socket and
-only removes the runtime directory it created itself. The parent process's `DISPLAY`,
-`WAYLAND_DISPLAY`, and `XDG_RUNTIME_DIR` stay intact until winit connects; the child
-Wayland client receives only the compositor's socket/runtime values.
+The compositor no longer opens a public Wayland socket (`albox-compositor-0`).
+In managed mode, every Wayland client is minted over the `[control]` socket
+(`mint_client{label, kind}`) and receives the socketpair end as `WAYLAND_SOCKET=3`.
+`RuntimeDir::prepare()` remains in `albox-compositor-core` for the in-process protocol tests.
 
 ## Protocol scope
 
@@ -75,17 +72,10 @@ and a real `wayland-client` xdg-shell/shm client. It asserts the event order
 configure -> ack -> commit -> render -> frame, samples a nonblank shm pixel from the
 compositor side, and verifies cleanup. It does not require a desktop session.
 
-Host smoke (requires a parent `DISPLAY` or `WAYLAND_DISPLAY` and a working winit/GL backend):
-
-```sh
-./tests/smoke-host.sh
-```
-
-The script starts the compositor, launches the real xdg client against its private socket,
-requires the client to draw a green shm frame and receive a frame callback, requires the
-compositor to print a sampled nonblank pixel marker, then prints `HOST_XDG_OK`. With no
-parent display it exits nonzero and prints no success marker. This is host evidence only,
-not board GPU/HDMI proof.
+Host real-window smoke scripts (`tests/smoke-host.sh`, `tests/smoke-host-kiosk.sh`,
+`tests/smoke-host-slint.sh`) were removed with the public socket and PoC launcher mode.
+Running a standalone host client now requires a control-socket peer that calls
+`mint_client{label, kind}` and passes the returned fd as `WAYLAND_SOCKET=3`.
 
 ## Board DRM backend (T723)
 
@@ -203,56 +193,31 @@ the vblank notifier are re-established. `smoke-drm.sh` judges post-resume keys
 only after the client logs `BOARD_EGL_CLIENT_POST_REACQUIRE_ARM`. No board run
 has been done for this commit: board proof is unverified.
 
-## App-start config
+## Config
 
-The compositor starts every program named by `/etc/albox-compositor/compositor.toml` (override the path
-with `ALBOX_COMPOSITOR_CONFIG`). There is no role: zero or more `[[apps]]` entries, each just a
-program to start, once the output and Wayland socket are ready, in file order:
+The compositor runs in managed mode only and starts no apps. Configuration is read from
+`/etc/albox-compositor/compositor.toml` (override the path with `ALBOX_COMPOSITOR_CONFIG`).
+Set `[control]` (`socket`, default `/run/albox-compositor/control.sock`, and required `uid`)
+so the control peer can mint Wayland clients, and optionally `[recovery]` (`chord`, `stop_flag`).
+The recovery chord is always armed by default.
 
-```toml
-[[apps]]
-command = "/usr/bin/albox-launcher"   # absolute path, no shell
-args = []
-restart = "always"           # always (default) | on-failure | never
-[apps.env]
-ALBOX_DATA_ROOT = "/path"
+For compatibility with existing image configs, `apps = []` (empty list only) and
+`[public_socket] enabled = false` (only with `[control]`) are accepted as deprecated no-ops.
+Non-empty `[[apps]]`, `[public_socket] enabled = true`, `[public_socket]` without `[control]`,
+and unknown fields are rejected with `CONFIG_INVALID` and exit status 3. Launcher override
+environment variables (`ALBOX_LAUNCHER`, `ALBOX_KIOSK_LAUNCHER`, `ALBOX_BOARD_CLIENT`,
+`ALBOX_LAUNCHER_ARGS`, `ALBOX_TRUST_FIRST_CLIENT`) are no longer read.
 
-[[apps]]
-command = "/usr/bin/some-helper"
-restart = "never"
-```
-
-**Kiosk app = the first entry.** Only entry 0 gets a fresh socketpair on fd 3
-(`WAYLAND_SOCKET=3`) and is trusted: it gets the full-output toplevel and the IR/keyboard
-focus. Later entries are helpers: they connect over the public socket (`WAYLAND_SOCKET` is
-removed from their environment), are never trusted, and once the kiosk app is trusted their
-toplevels are not shown and get no kiosk keys. Public-socket clients are never trusted;
-`ALBOX_TRUST_FIRST_CLIENT` is a host test shortcut that is ignored when any app is configured.
-Window stacking among several apps is out of scope (later apps-stack row).
-
-**Restart.** `always` respawns after a 250ms..5s backoff (reset after 30s healthy), including
-after spawn failures; `on-failure` respawns after a spawn failure, a non-zero/signal exit or
-(entry 0) a kiosk disconnect, not after a clean exit; `never` starts once and never retries.
-With `never`/`on-failure` on entry 0 the kiosk can stay blank until an external restart.
-
-**Isolation.** Each entry is supervised independently; a spawn failure or crash affects only
-that entry and is logged per app (`APP_SPAWNED`/`APP_EXITED`/`APP_SPAWN_FAILED`/`APP_RESTART_IN`/
-`APP_REAPED index=N program=...`; entry 0 keeps the `LAUNCHER_*` markers with `index=0`).
-Losing kiosk trust never kills or reschedules helpers. An absent *default*
-`/etc/albox-compositor/compositor.toml` logs `CONFIG_MISSING path=...` and runs app-less. An explicit
+An absent *default* `/etc/albox-compositor/compositor.toml` logs `CONFIG_MISSING path=...`
+and runs with `Config::default()` (`control: None`, recovery chord armed). An explicit
 `ALBOX_COMPOSITOR_CONFIG` that is missing or unreadable, or any invalid file, logs
-`CONFIG_MISSING`/`CONFIG_INVALID path=... reason=...` (unknown fields such as `role` are invalid)
-and the process exits 3 before any display, seat or DRM resource is acquired.
+`CONFIG_MISSING`/`CONFIG_INVALID path=... reason=...` and exits 3 before any display, seat
+or DRM resource is acquired.
 
-**Shutdown and exit statuses.** SIGTERM and SIGINT (one handler, both backends) stop respawning,
-kill and reap every app in config order (`LAUNCHER_REAPED`/`APP_REAPED`), tear DRM down once
-(`BOARD_DRM_TEARDOWN`) and exit 0. Other statuses: 1 a DRM backend error (`BOARD_DRM_FATAL`),
-2 a backend feature selection error, 3 a config error. The DRM teardown on a real board is
-verified on the board, not by the host test. `albox-compositor --version` prints
+**Shutdown and exit statuses.** SIGTERM, SIGINT, and the recovery chord (one handler, both
+backends) tear DRM down once (`BOARD_DRM_TEARDOWN`) and exit 0. Other statuses: 1 a DRM
+backend error (`BOARD_DRM_FATAL`), 2 a backend feature selection error, 3 a config error.
+The DRM teardown on a real board is verified on the board, not by the host test.
+`albox-compositor --version` prints
 `albox-compositor <version> <git hash|unknown>`; the hash is the compile-time environment variable
 `ALBOX_GIT_HASH` (the recipe sets it; unset or empty prints `unknown`).
-
-**Overrides.** `ALBOX_LAUNCHER`/`ALBOX_KIOSK_LAUNCHER` (host) and `ALBOX_BOARD_CLIENT` (DRM)
-replace only entry 0's program (args from `ALBOX_LAUNCHER_ARGS`), creating entry 0 when the file
-has none; entry 0's env/restart and entries 1.. still start. To isolate a board smoke from
-helpers set `ALBOX_COMPOSITOR_CONFIG` to an empty file.

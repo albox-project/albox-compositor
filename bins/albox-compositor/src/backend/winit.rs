@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::shell_element::{ShellElement, SurfaceElement};
+use crate::config::{self, Config, TERMINATE};
 use crate::control::Control;
-use crate::launcher::{self, Config, Supervisor, SOCKET_NAME, TERMINATE};
-use albox_compositor_core::{AlboxState, ClientState, RuntimeDir, SharedState};
+use albox_compositor_core::{AlboxState, ClientState, SharedState};
 use smithay::backend::input::{InputEvent, KeyState, KeyboardKeyEvent};
 use smithay::backend::renderer::element::surface::{
     render_elements_from_surface_tree, WaylandSurfaceRenderElement,
@@ -31,10 +31,7 @@ const F_SETFL: i32 = 4;
 const O_NONBLOCK: i32 = 2048;
 
 pub fn run(config: Config) {
-    let runtime = RuntimeDir::prepare().expect("runtime dir");
     // Managed mode has no public socket: every client is minted over the control socket.
-    let managed = config.control.is_some();
-    let listener = (!managed).then(|| runtime.socket(SOCKET_NAME).expect("wayland socket"));
     let mut control = config.control.as_ref().map(|control| {
         Control::bind(control).unwrap_or_else(|error| {
             eprintln!("CONTROL_BIND_FATAL {error}");
@@ -51,7 +48,7 @@ pub fn run(config: Config) {
     let disconnects = client_state.disconnects.clone();
     let mut state = AlboxState::new(&display.handle(), shared.clone());
     state.disconnects = disconnects;
-    launcher::arm_recovery(&mut state, config.recovery);
+    config::arm_recovery(&mut state, config.recovery);
 
     let (mut backend, mut window) = winit::init::<GlesRenderer>().expect("winit backend");
     let headless = env::var_os("ALBOX_HEADLESS_HOST").is_some();
@@ -85,30 +82,12 @@ pub fn run(config: Config) {
     if !headless {
         state.configure_output((output_size.w as u32, output_size.h as u32), 60_000);
     }
-    let mut supervisor = Supervisor::new(config.apps, runtime.path());
-    supervisor.tick(&mut display.handle(), &mut state);
 
-    let mut clients = Vec::new();
     let mut render_pending = true;
     let mut last_frame = Instant::now() - Duration::from_secs(1);
     loop {
         if let Some(control) = control.as_mut() {
             control.pump(&mut display.handle(), &mut state);
-        }
-        if let Some(Ok(Some(stream))) = listener.as_ref().map(|l| l.accept()) {
-            if let Ok(client) = display
-                .handle()
-                .insert_client(stream, Arc::new(state.client_state()))
-            {
-                if launcher::trust_first_client(
-                    env::var_os("ALBOX_TRUST_FIRST_CLIENT").is_some(),
-                    supervisor.managed(),
-                    state.shell.trusted_identity().is_some(),
-                ) {
-                    state.trust_launcher(client.id());
-                }
-                clients.push(client);
-            }
         }
         let _ = display.dispatch_clients(&mut state);
         let _ = display.flush_clients();
@@ -146,7 +125,7 @@ pub fn run(config: Config) {
             let mut bytes = [0u8; 2];
             match file.read(&mut bytes) {
                 Ok(2) => {
-                    launcher::dispatch_key(
+                    config::dispatch_key(
                         &mut state,
                         bytes[0] as u32,
                         if bytes[1] == 1 {
@@ -165,7 +144,6 @@ pub fn run(config: Config) {
 
         let was_trusted = state.shell.trusted_identity().is_some();
         state.drain_disconnects();
-        supervisor.tick(&mut display.handle(), &mut state);
         if was_trusted && state.shell.trusted_identity().is_none() {
             println!(
                 "LAUNCHER_CLEARED focus={}",
@@ -234,8 +212,6 @@ pub fn run(config: Config) {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-
-    supervisor.reap_all();
 }
 
 fn render_and_submit(
@@ -310,7 +286,7 @@ fn apply_winit_event(state: &mut AlboxState, event: WinitEvent, start: Option<&I
         WinitEvent::Input(InputEvent::Keyboard { event }) => {
             let code = event.key_code().raw() - 8;
             let time = start.map(|s| s.elapsed().as_millis() as u32).unwrap_or(0);
-            launcher::dispatch_key(state, code, event.state(), time);
+            config::dispatch_key(state, code, event.state(), time);
         }
         WinitEvent::Focus(false) => state.set_host_focus_gate(Some(false)),
         WinitEvent::Focus(true) => state.set_host_focus_gate(Some(true)),

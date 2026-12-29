@@ -1,11 +1,11 @@
 #[cfg(any(feature = "host", feature = "drm"))]
 mod backend;
+#[cfg(any(feature = "host", feature = "drm"))]
+mod config;
 #[cfg_attr(not(any(feature = "host", feature = "drm")), allow(dead_code))]
 mod control;
-#[cfg(any(feature = "host", feature = "drm"))]
-mod launcher;
 
-/// Exit status for a missing or invalid app-start config.
+/// Exit status for a missing or invalid config.
 #[cfg(any(feature = "host", feature = "drm"))]
 const EXIT_CONFIG: i32 = 3;
 
@@ -31,18 +31,16 @@ fn main() {
         (true, false) => {
             #[cfg(feature = "host")]
             {
-                launcher::install_signal_handlers();
-                let config = launcher::load(&["ALBOX_LAUNCHER", "ALBOX_KIOSK_LAUNCHER"])
-                    .unwrap_or_else(|_| std::process::exit(EXIT_CONFIG));
+                config::install_signal_handlers();
+                let config = config::load().unwrap_or_else(|_| std::process::exit(EXIT_CONFIG));
                 backend::winit::run(config);
             }
         }
         (false, true) => {
             #[cfg(feature = "drm")]
             {
-                launcher::install_signal_handlers();
-                let config = launcher::load(&["ALBOX_BOARD_CLIENT"])
-                    .unwrap_or_else(|_| std::process::exit(EXIT_CONFIG));
+                config::install_signal_handlers();
+                let config = config::load().unwrap_or_else(|_| std::process::exit(EXIT_CONFIG));
                 let shared = albox_compositor_core::SharedState::new();
                 if let Err(error) = backend::udev::run(shared, config) {
                     eprintln!("BOARD_DRM_FATAL {error}");

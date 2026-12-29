@@ -1,6 +1,6 @@
 # Managed-mode control socket
 
-Implemented in `bins/albox-compositor/src/control.rs`; backend wiring is a later row.
+Implemented in `bins/albox-compositor/src/control.rs` and wired into both the host and DRM backends.
 
 - Socket: `/run/albox-compositor/control.sock` (directory 0750 when created here, socket 0600).
   The path and the allowed uid are `ControlConfig` fields, so tests use a temp dir.
@@ -37,8 +37,7 @@ Implemented in `bins/albox-compositor/src/control.rs`; backend wiring is a later
   (`CLEAR_ONLY`) and dark purple on winit.
 - In kiosk mode only the selected mapped app is drawn above the mapped trusted
   launcher; Home from an app hides it, restores launcher-only display and then sends
-  Home to the launcher. Without labels
-  (PoC mode) nothing changes.
+  Home to the launcher.
 
 Host tests print `CONTROL_READY_EPOCH PASS`, `MANAGED_LABEL_DENY PASS` and
 `CONTROL_DISCONNECT_RESETS PASS` and
@@ -47,8 +46,7 @@ The foreign-uid case configures a control uid that differs from the test's own u
 
 ## Recovery chord
 
-`[recovery]` (optional keys `chord`, `stop_flag`) arms a reserved key chord. It is on by
-default in managed mode (`[control]`) and off in PoC mode unless `[recovery]` is present.
+`[recovery]` (optional keys `chord`, `stop_flag`) arms a reserved key chord. It is always on by default.
 
 - `chord` default `ctrl+alt+shift+backspace`: any of `ctrl`, `alt`, `shift` plus exactly one
   key (`backspace`, `esc`, `delete`, `home`, `menu`, `enter` or `key<evdev code>` for a

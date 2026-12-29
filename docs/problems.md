@@ -18,11 +18,8 @@ the GPU at 432 MHz.
 - [A key held during a focus change shows up in the next client](#a-key-held-during-a-focus-change-shows-up-in-the-next-client)
 - [Only a few keys reach apps](#only-a-few-keys-reach-apps)
 - [The normal build and tests skip the board code](#the-normal-build-and-tests-skip-the-board-code)
-- [clippy fails with the `host` feature](#clippy-fails-with-the-host-feature)
 - [The kiosk tests fail together without `XDG_RUNTIME_DIR`](#the-kiosk-tests-fail-together-without-xdg_runtime_dir)
 - [`launcher_disconnect_frees_slot` fails at random](#launcher_disconnect_frees_slot-fails-at-random)
-- [The kiosk smoke test does not prove the Back key](#the-kiosk-smoke-test-does-not-prove-the-back-key)
-- [The desktop smoke test hangs inside Xwayland](#the-desktop-smoke-test-hangs-inside-xwayland)
 - [The board smoke test cannot pass](#the-board-smoke-test-cannot-pass)
 
 ## How to add an entry
@@ -434,7 +431,7 @@ Copy this block to the end of the matching area:
 - **Solution:** do nothing if the launcher already has the focus. In the smoke
   test, losing the focus is now a failure (e4fe6e0).
 - **Status:** solved.
-- **Proof:** `tests/smoke-host-kiosk.sh` passes. Its client stops with an error if
+- **Proof:** `tests/smoke-host-kiosk.sh` passed (later removed with PoC mode). Its client stops with an error if
   it loses the focus.
 
 ### A key held during a focus change shows up in the next client
@@ -543,9 +540,10 @@ Copy this block to the end of the matching area:
   `Option::is_none_or` in `launcher.rs`.
 - **Cause:** we declare Rust 1.80.1, and this function came with 1.82. CI does not
   build this feature, so it does not notice.
-- **Solution:** none yet. `map_or(true, ...)` does the same and is what `state.rs`
-  uses.
-- **Status:** open.
+- **Solution:** `launcher.rs` was replaced by `config.rs` with PoC mode removed,
+  and the `is_none_or` call is gone.
+- **Status:** solved.
+- **Proof:** `cargo clippy --workspace --all-targets --locked --features host -- -D warnings`.
 
 ### CI fails with "items after a test module"
 
@@ -598,8 +596,9 @@ Copy this block to the end of the matching area:
 - **Cause:** it searches for `CLIENT_KEY_PRESSED 1`. That text is also part of the
   lines for keys 102, 103, 105, 106, 108 and 139. The script also does not check
   that Home is released.
-- **Solution:** none yet. The script must match the whole number.
-- **Status:** open.
+- **Solution:** `tests/smoke-host-kiosk.sh` was deleted when PoC mode and the
+  public socket were removed.
+- **Status:** solved.
 
 ### Test clients saw every key twice
 
@@ -614,9 +613,9 @@ Copy this block to the end of the matching area:
   frame. Seen only before e4fe6e0.
 - **Cause:** Likely: the graphics driver waits for the outer display, here
   Xwayland. The process was blocked in the driver's X11 code.
-- **Solution:** e4fe6e0 changed the drawing loop, and the test then passed in a
-  Wayland session. It was not tried again inside Xwayland, so this may be solved.
-- **Status:** open.
+- **Solution:** `tests/smoke-host.sh` was deleted when PoC mode and the public
+  socket were removed.
+- **Status:** solved.
 
 ### The board smoke test cannot pass
 
@@ -629,5 +628,7 @@ Copy this block to the end of the matching area:
   `no-first-client-content-flip-complete`.
 - **Solution:** none yet. Wait for a line that we do print, and correct the three
   flip patterns. Then also wait for a higher flip id after the second picture:
-  since d789314 there is no extra flip that raises it.
+  since d789314 there is no extra flip that raises it. `ALBOX_BOARD_CLIENT` was
+  also removed with PoC mode, so repairing it requires a control-socket peer to
+  mint a `launcher` fd.
 - **Status:** open.

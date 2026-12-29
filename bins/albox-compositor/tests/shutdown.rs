@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 const BIN: &str = env!("CARGO_BIN_EXE_albox-compositor");
 
 extern "C" {
+    fn getuid() -> u32;
     fn kill(pid: i32, sig: i32) -> i32;
 }
 
@@ -41,13 +42,6 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
-    let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-    path
 }
 
 /// A private Xvfb for the winit backend (the parent session's runtime dir is replaced,
@@ -160,82 +154,50 @@ impl Run {
     }
 }
 
-fn pids(log: &[String], marker: &str) -> Vec<i32> {
-    log.iter()
-        .filter(|l| l.contains(marker))
-        .filter_map(|l| {
-            l.split("pid=")
-                .nth(1)?
-                .split_whitespace()
-                .next()?
-                .parse()
-                .ok()
-        })
-        .collect()
-}
-
-fn alive(pid: i32) -> bool {
-    unsafe {
-        kill(pid, 0) == 0
-            && !fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z"))
-    }
-}
-
 fn shutdown_case(signal: i32, tag: &str, slot: u32) {
     let scratch = Scratch::new(tag);
     let mut reaper = Reaper(Vec::new());
     let Some(x) = display(&mut reaper, &scratch.0, slot) else {
         panic!("no display and Xvfb unavailable");
     };
-    let app = script(&scratch.0, "app.sh", "exec sleep 600");
+    let control = scratch.0.join("control.sock");
     let config = scratch.0.join("compositor.toml");
     fs::write(
         &config,
         format!(
-            "[[apps]]\ncommand = \"{0}\"\nrestart = \"always\"\n\n[[apps]]\ncommand = \"{0}\"\nrestart = \"always\"\n",
-            app.display()
+            "[control]\nsocket = \"{}\"\nuid = {}\n",
+            control.display(),
+            unsafe { getuid() }
         ),
     )
     .unwrap();
     let mut run = Run::start(&scratch.0, &config, &x);
     assert!(
-        run.wait_for("LAUNCHER_SPAWNED", 20),
-        "no LAUNCHER_SPAWNED:\n{}",
+        run.wait_for("MANAGED_MODE public_socket=off", 20),
+        "no MANAGED_MODE:\n{}",
         run.log()
     );
-    assert!(
-        run.wait_for("APP_SPAWNED", 20),
-        "no APP_SPAWNED:\n{}",
-        run.log()
-    );
-    let children: Vec<i32> = pids(&run.seen, "SPAWNED");
-    assert_eq!(children.len(), 2, "{}", run.log());
+    assert!(control.exists(), "control socket missing:\n{}", run.log());
+    use std::os::unix::fs::FileTypeExt;
+    let wayland_sockets: Vec<_> = fs::read_dir(scratch.0.join("run"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_socket()))
+        .collect();
+    assert!(wayland_sockets.is_empty(), "found public wayland socket");
     assert!(unsafe { kill(run.child.id() as i32, signal) } == 0);
     let status = run.exit(10);
     let status = status.unwrap_or_else(|| panic!("no exit after signal {signal}:\n{}", run.log()));
     assert_eq!(status.code(), Some(0), "{}", run.log());
-    assert!(
-        run.seen.iter().any(|l| l.contains("LAUNCHER_REAPED")),
-        "{}",
-        run.log()
-    );
-    assert!(
-        run.seen.iter().any(|l| l.contains("APP_REAPED")),
-        "{}",
-        run.log()
-    );
-    for pid in children {
-        assert!(!alive(pid), "child {pid} still alive");
-    }
 }
 
 #[test]
-fn sigterm_reaps_every_app_and_exits_zero() {
+fn sigterm_exits_zero() {
     shutdown_case(15, "term", 0);
 }
 
 #[test]
-fn sigint_reaps_every_app_and_exits_zero() {
+fn sigint_exits_zero() {
     shutdown_case(2, "int", 1);
 }
 

@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use albox_compositor_core::{AlboxState, RenderGate, SharedState};
@@ -21,8 +20,8 @@ use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::Display;
 
 use super::drm::{BoardTarget, DrmBoard};
+use crate::config::{arm_recovery, Config, TERMINATE};
 use crate::control::Control;
-use crate::launcher::{arm_recovery, Config, Supervisor, SOCKET_NAME, TERMINATE};
 
 pub struct SessionLifetime {
     pub session: LibSeatSession,
@@ -71,13 +70,6 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
 
     let display: Display<AlboxState> = Display::new().map_err(|e| format!("display: {e}"))?;
     // Managed mode has no public socket: every client is minted over the control socket.
-    let listener = match config.control {
-        Some(_) => None,
-        None => Some(
-            smithay::wayland::socket::ListeningSocketSource::with_name(SOCKET_NAME)
-                .map_err(|e| format!("wayland socket: {e}"))?,
-        ),
-    };
     let control = config
         .control
         .as_ref()
@@ -106,10 +98,6 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
         drm_generation: 1,
         flip_id: 0,
         control,
-        launcher: Supervisor::new(
-            config.apps,
-            std::path::Path::new(&std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default()),
-        ),
     };
     arm_recovery(&mut state.albox, config.recovery);
     let (drm, notifier) =
@@ -123,10 +111,6 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
         register_drm_notifier(&handle, notifier, state.drm_generation)
             .map_err(|e| format!("initial drm notifier: {e}"))?,
     );
-
-    state
-        .launcher
-        .tick(&mut state.display.handle(), &mut state.albox);
 
     let session = RefCell::new(sessions.session.clone());
     let card_for_resume = card.clone();
@@ -192,19 +176,6 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
         })
         .map_err(|e| format!("udev source: {e}"))?;
 
-    if let Some(listener) = listener {
-        event_loop
-            .handle()
-            .insert_source(listener, |stream, _, state| {
-                // Public-socket clients are never trusted; only the supervised launcher is.
-                let _ = state
-                    .display
-                    .handle()
-                    .insert_client(stream, Arc::new(state.albox.client_state()));
-            })
-            .map_err(|e| format!("wayland source: {e}"))?;
-    }
-
     // Serve clients as soon as they write, so a commit does not wait for a tick.
     let display_fd = state
         .display
@@ -239,9 +210,6 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
                     control.pump(&mut state.display.handle(), &mut state.albox);
                 }
                 let _ = state.service_clients();
-                state
-                    .launcher
-                    .tick(&mut state.display.handle(), &mut state.albox);
                 state.albox.gate.on_tick();
                 state.try_render();
                 // Idle ticks reach this too: the flag refresh is cheap and clone-free.
@@ -267,8 +235,7 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
         .map_err(|e| format!("timer source: {e}"))?;
 
     // Bounded turns so a signal is noticed even when no source is ready. A signal that
-    // interrupts a dispatch (EINTR) is a clean stop; dropping `state` reaps the apps and
-    // tears DRM down.
+    // interrupts a dispatch (EINTR) is a clean stop; dropping `state` tears DRM down.
     while !TERMINATE.load(Ordering::SeqCst) {
         if let Err(error) = event_loop.dispatch(Some(Duration::from_millis(100)), &mut state) {
             if TERMINATE.load(Ordering::SeqCst) {
@@ -301,7 +268,7 @@ fn on_key(state: &mut BoardState, event: &impl KeyboardKeyEvent<LibinputInputBac
     }
     let time = state.start.elapsed().as_millis() as u32;
     let focused = state.albox.keyboard_focus_is_launcher();
-    let routed = crate::launcher::dispatch_key(&mut state.albox, code, key_state, time);
+    let routed = crate::config::dispatch_key(&mut state.albox, code, key_state, time);
     println!(
         "BOARD_INPUT_KEY xkb={xkb} evdev={code} state={key_state:?} active={} focused={focused} routed={routed}",
         state.active
@@ -392,13 +359,11 @@ struct BoardState {
     drm_generation: u64,
     flip_id: u64,
     control: Option<Control>,
-    launcher: Supervisor,
 }
 
 impl Drop for BoardState {
-    /// Every exit path after the apps or DRM exist: reap the apps, then release DRM once.
+    /// Every exit path after DRM exists: release DRM once.
     fn drop(&mut self) {
-        self.launcher.reap_all();
         if let Some(drm) = self.drm.take() {
             drm.teardown();
         }
