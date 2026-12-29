@@ -70,14 +70,8 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
 
     let display: Display<AlboxState> = Display::new().map_err(|e| format!("display: {e}"))?;
     // Managed mode has no public socket: every client is minted over the control socket.
-    let control = config
-        .control
-        .as_ref()
-        .map(|c| Control::bind(c).map_err(|e| format!("control socket: {e}")))
-        .transpose()?;
-    if let Some(control) = &control {
-        println!("MANAGED_MODE public_socket=off epoch={}", control.epoch());
-    }
+    let control = Control::bind(&config.control).map_err(|e| format!("control socket: {e}"))?;
+    println!("MANAGED_MODE public_socket=off epoch={}", control.epoch());
 
     let mut event_loop: EventLoop<'static, BoardState> =
         EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
@@ -206,9 +200,9 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
         .insert_source(
             smithay::reexports::calloop::timer::Timer::from_duration(Duration::from_millis(16)),
             |_, _, state| {
-                if let Some(control) = state.control.as_mut() {
-                    control.pump(&mut state.display.handle(), &mut state.albox);
-                }
+                state
+                    .control
+                    .pump(&mut state.display.handle(), &mut state.albox);
                 let _ = state.service_clients();
                 state.albox.gate.on_tick();
                 state.try_render();
@@ -358,7 +352,7 @@ struct BoardState {
     handle: LoopHandle<'static, BoardState>,
     drm_generation: u64,
     flip_id: u64,
-    control: Option<Control>,
+    control: Control,
 }
 
 impl Drop for BoardState {

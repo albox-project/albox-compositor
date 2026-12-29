@@ -71,6 +71,9 @@ name = "albox-smoke-tests"
 version = "0.1.0"
 dependencies = [
  "albox-compositor-core",
+ "albox-ipc",
+ "libc",
+ "serde_json",
  "smithay",
  "tempfile",
  "wayland-client",

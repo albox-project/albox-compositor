@@ -32,15 +32,11 @@ const O_NONBLOCK: i32 = 2048;
 
 pub fn run(config: Config) {
     // Managed mode has no public socket: every client is minted over the control socket.
-    let mut control = config.control.as_ref().map(|control| {
-        Control::bind(control).unwrap_or_else(|error| {
-            eprintln!("CONTROL_BIND_FATAL {error}");
-            std::process::exit(1);
-        })
+    let mut control = Control::bind(&config.control).unwrap_or_else(|error| {
+        eprintln!("CONTROL_BIND_FATAL {error}");
+        std::process::exit(1);
     });
-    if let Some(control) = &control {
-        println!("MANAGED_MODE public_socket=off epoch={}", control.epoch());
-    }
+    println!("MANAGED_MODE public_socket=off epoch={}", control.epoch());
 
     let mut display: Display<AlboxState> = Display::new().expect("display");
     let shared = SharedState::new();
@@ -86,9 +82,7 @@ pub fn run(config: Config) {
     let mut render_pending = true;
     let mut last_frame = Instant::now() - Duration::from_secs(1);
     loop {
-        if let Some(control) = control.as_mut() {
-            control.pump(&mut display.handle(), &mut state);
-        }
+        control.pump(&mut display.handle(), &mut state);
         let _ = display.dispatch_clients(&mut state);
         let _ = display.flush_clients();
 

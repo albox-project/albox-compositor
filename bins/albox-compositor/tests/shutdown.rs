@@ -201,7 +201,7 @@ fn sigint_exits_zero() {
     shutdown_case(2, "int", 1);
 }
 
-fn config_fatal(tag: &str, content: Option<&str>, marker: &str) {
+fn config_fatal(tag: &str, content: Option<&str>, marker: &str, detail: Option<&str>) {
     let scratch = Scratch::new(tag);
     let config = scratch.0.join("compositor.toml");
     if let Some(text) = content {
@@ -218,6 +218,9 @@ fn config_fatal(tag: &str, content: Option<&str>, marker: &str) {
     let text = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(3), "{text}");
     assert!(text.contains(marker), "{text}");
+    if let Some(detail) = detail {
+        assert!(text.contains(detail), "expected {detail:?} in {text}");
+    }
     assert!(
         !text.contains("BOARD_DRM_FATAL") && !text.contains("panicked"),
         "{text}"
@@ -226,12 +229,34 @@ fn config_fatal(tag: &str, content: Option<&str>, marker: &str) {
 
 #[test]
 fn explicit_invalid_config_exits_three() {
-    config_fatal("invalid", Some("this is [not toml\n"), "CONFIG_INVALID");
+    config_fatal(
+        "invalid",
+        Some("this is [not toml\n"),
+        "CONFIG_INVALID",
+        None,
+    );
 }
 
 #[test]
 fn explicit_missing_config_exits_three() {
-    config_fatal("missing", None, "CONFIG_MISSING");
+    config_fatal("missing", None, "CONFIG_MISSING", None);
+}
+
+#[test]
+fn rejected_deprecated_and_missing_control_configs_exit_three() {
+    config_fatal("apps", Some("apps = []\n"), "CONFIG_INVALID", Some("apps"));
+    config_fatal(
+        "public-socket",
+        Some("[control]\nuid = 1\n[public_socket]\nenabled = false\n"),
+        "CONFIG_INVALID",
+        Some("public_socket"),
+    );
+    config_fatal(
+        "no-control",
+        Some("[recovery]\nstop_flag = \"/run/albox/stop\"\n"),
+        "CONFIG_INVALID",
+        Some("[control]"),
+    );
 }
 
 #[test]

@@ -27,7 +27,7 @@ fn public_socket_off() {
     fs::write(
         &config,
         format!(
-            "[control]\nsocket = \"{}\"\nuid = {}\n\n[public_socket]\nenabled = false\n",
+            "[control]\nsocket = \"{}\"\nuid = {}\n",
             control.display(),
             unsafe { getuid() }
         ),

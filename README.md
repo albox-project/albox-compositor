@@ -72,10 +72,10 @@ and a real `wayland-client` xdg-shell/shm client. It asserts the event order
 configure -> ack -> commit -> render -> frame, samples a nonblank shm pixel from the
 compositor side, and verifies cleanup. It does not require a desktop session.
 
-Host real-window smoke scripts (`tests/smoke-host.sh`, `tests/smoke-host-kiosk.sh`,
-`tests/smoke-host-slint.sh`) were removed with the public socket and PoC launcher mode.
-Running a standalone host client now requires a control-socket peer that calls
-`mint_client{label, kind}` and passes the returned fd as `WAYLAND_SOCKET=3`.
+Host real-window smoke scripts `tests/smoke-host-kiosk.sh` and `tests/smoke-host-slint.sh`
+were removed with the public socket and PoC launcher mode. `tests/smoke-host.sh` is
+restored using the dev helper `tests/src/bin/mint-run.rs`, which calls
+`mint_client{label, kind}` over `[control]` and passes the returned fd as `WAYLAND_SOCKET=3`.
 
 ## Board DRM backend (T723)
 
@@ -197,22 +197,19 @@ has been done for this commit: board proof is unverified.
 
 The compositor runs in managed mode only and starts no apps. Configuration is read from
 `/etc/albox-compositor/compositor.toml` (override the path with `ALBOX_COMPOSITOR_CONFIG`).
-Set `[control]` (`socket`, default `/run/albox-compositor/control.sock`, and required `uid`)
-so the control peer can mint Wayland clients, and optionally `[recovery]` (`chord`, `stop_flag`).
-The recovery chord is always armed by default.
+`[control]` (`socket`, default `/run/albox-compositor/control.sock`, and required `uid`) is
+required so the control peer can mint Wayland clients; `[recovery]` (`chord`, `stop_flag`) is
+optional and the recovery chord is always armed by default.
 
-For compatibility with existing image configs, `apps = []` (empty list only) and
-`[public_socket] enabled = false` (only with `[control]`) are accepted as deprecated no-ops.
-Non-empty `[[apps]]`, `[public_socket] enabled = true`, `[public_socket]` without `[control]`,
-and unknown fields are rejected with `CONFIG_INVALID` and exit status 3. Launcher override
-environment variables (`ALBOX_LAUNCHER`, `ALBOX_KIOSK_LAUNCHER`, `ALBOX_BOARD_CLIENT`,
-`ALBOX_LAUNCHER_ARGS`, `ALBOX_TRUST_FIRST_CLIENT`) are no longer read.
+Deprecated `apps` and `[public_socket]` fields, missing `[control]`, and unknown fields are
+rejected with `CONFIG_INVALID` and exit status 3. Launcher override environment variables
+(`ALBOX_LAUNCHER`, `ALBOX_KIOSK_LAUNCHER`, `ALBOX_BOARD_CLIENT`, `ALBOX_LAUNCHER_ARGS`,
+`ALBOX_TRUST_FIRST_CLIENT`) are no longer read.
 
-An absent *default* `/etc/albox-compositor/compositor.toml` logs `CONFIG_MISSING path=...`
-and runs with `Config::default()` (`control: None`, recovery chord armed). An explicit
-`ALBOX_COMPOSITOR_CONFIG` that is missing or unreadable, or any invalid file, logs
-`CONFIG_MISSING`/`CONFIG_INVALID path=... reason=...` and exits 3 before any display, seat
-or DRM resource is acquired.
+An absent `/etc/albox-compositor/compositor.toml` (or explicit `ALBOX_COMPOSITOR_CONFIG`) logs
+`CONFIG_MISSING path=...` and exits 3; an unreadable or invalid file logs
+`CONFIG_INVALID path=... reason=...` and exits 3 before any display, seat or DRM resource is
+acquired.
 
 **Shutdown and exit statuses.** SIGTERM, SIGINT, and the recovery chord (one handler, both
 backends) tear DRM down once (`BOARD_DRM_TEARDOWN`) and exit 0. Other statuses: 1 a DRM

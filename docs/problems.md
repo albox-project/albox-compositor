@@ -614,7 +614,8 @@ Copy this block to the end of the matching area:
 - **Cause:** Likely: the graphics driver waits for the outer display, here
   Xwayland. The process was blocked in the driver's X11 code.
 - **Solution:** `tests/smoke-host.sh` was deleted when PoC mode and the public
-  socket were removed.
+  socket were removed, and later restored to launch `xdg-client` via `mint-run`
+  over the control socket.
 - **Status:** solved.
 
 ### The board smoke test cannot pass

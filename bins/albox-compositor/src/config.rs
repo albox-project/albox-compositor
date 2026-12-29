@@ -54,29 +54,15 @@ pub fn dispatch_key(state: &mut AlboxState, code: u32, key_state: KeyState, time
 /// Parsed managed-mode configuration.
 #[derive(Debug, PartialEq)]
 pub struct Config {
-    pub control: Option<ControlConfig>,
+    pub control: ControlConfig,
     /// Recovery chord and stop-flag path (always armed by default).
     pub recovery: (Chord, PathBuf),
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            control: None,
-            recovery: default_recovery(),
-        }
-    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
-    /// Deprecated compatibility field: only an empty list (`apps = []`) is accepted.
-    #[serde(default)]
-    apps: Vec<toml::Value>,
     control: Option<ControlSection>,
-    /// Deprecated compatibility field: only `enabled = false` with `[control]` is accepted.
-    public_socket: Option<PublicSocket>,
     recovery: Option<RecoverySection>,
 }
 
@@ -94,30 +80,15 @@ struct ControlSection {
     uid: u32,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PublicSocket {
-    enabled: bool,
-}
-
 /// Parses the config text for managed mode.
 pub fn parse_config(text: &str) -> Result<Config, String> {
     let file: ConfigFile = toml::from_str(text).map_err(|e| e.to_string().replace('\n', " "))?;
-    if !file.apps.is_empty() {
-        return Err("[[apps]] is not supported: managed mode starts no apps".into());
-    }
-    if file.public_socket.as_ref().is_some_and(|p| p.enabled) {
-        return Err("[public_socket] enabled=true is not supported".into());
-    }
-    let control = match file.control {
-        Some(section) => Some(ControlConfig {
-            socket: section.socket.unwrap_or_else(|| DEFAULT_SOCKET.into()),
-            uid: section.uid,
-        }),
-        None if file.public_socket.is_some() => {
-            return Err("[public_socket] is only valid together with [control]".into());
-        }
-        None => None,
+    let section = file
+        .control
+        .ok_or_else(|| "[control] is required".to_string())?;
+    let control = ControlConfig {
+        socket: section.socket.unwrap_or_else(|| DEFAULT_SOCKET.into()),
+        uid: section.uid,
     };
     let recovery = match file.recovery {
         Some(section) => (
@@ -139,8 +110,7 @@ pub enum ConfigError {
 }
 
 /// Loads the compositor config.
-/// An explicit `ALBOX_COMPOSITOR_CONFIG` that is missing or unreadable, or any invalid
-/// file, is fatal; an absent default file uses `Config::default()`.
+/// A missing, unreadable, or invalid config file is fatal.
 pub fn load() -> Result<Config, ConfigError> {
     let explicit = env::var_os(CONFIG_ENV);
     let path = explicit
@@ -154,25 +124,18 @@ pub fn load() -> Result<Config, ConfigError> {
         })?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             eprintln!("CONFIG_MISSING path={}", path.display());
-            if explicit.is_some() {
-                return Err(ConfigError::Missing);
-            }
-            Config::default()
+            return Err(ConfigError::Missing);
         }
         Err(e) => {
             eprintln!("CONFIG_INVALID path={} reason={e}", path.display());
             return Err(ConfigError::Invalid);
         }
     };
-    if let Some(control) = &config.control {
-        println!(
-            "CONTROL_CONFIG socket={} uid={}",
-            control.socket.display(),
-            control.uid
-        );
-    } else {
-        println!("CONTROL_CONFIG none: no client can connect");
-    }
+    println!(
+        "CONTROL_CONFIG socket={} uid={}",
+        config.control.socket.display(),
+        config.control.uid
+    );
     Ok(config)
 }
 
@@ -197,20 +160,20 @@ mod tests {
 
     #[test]
     fn recovery_config_is_managed_default_or_explicit() {
-        assert_eq!(parse_config("").unwrap(), Config::default());
-        assert_eq!(
-            parse_config("").unwrap().recovery.1,
-            PathBuf::from(DEFAULT_STOP_FLAG)
-        );
+        let missing = parse_config("").unwrap_err();
+        assert!(missing.contains("[control] is required"), "{missing}");
         let managed = parse_config("[control]\nuid=1").unwrap().recovery;
         assert_eq!(managed.1, PathBuf::from(DEFAULT_STOP_FLAG));
-        let explicit =
-            parse_config("[recovery]\nchord=\"ctrl+alt+shift+key116\"\nstop_flag=\"/t/s\"")
-                .unwrap()
-                .recovery;
+        let explicit = parse_config(
+            "[control]\nuid=1\n[recovery]\nchord=\"ctrl+alt+shift+key116\"\nstop_flag=\"/t/s\"",
+        )
+        .unwrap()
+        .recovery;
         assert_eq!(explicit.1, PathBuf::from("/t/s"));
-        assert!(parse_config("[recovery]\nchord=\"bogus\"").is_err());
-        assert!(parse_config("[recovery]\nx=1").is_err());
+        let bogus_chord =
+            parse_config("[control]\nuid = 1\n[recovery]\nchord = \"bogus\"").unwrap_err();
+        assert!(!bogus_chord.contains("[control]"), "{bogus_chord}");
+        assert!(parse_config("[control]\nuid = 1\n[recovery]\nx=1").is_err());
     }
 
     #[test]
@@ -244,31 +207,48 @@ mod tests {
 
     #[test]
     fn control_section_selects_managed_mode() {
-        let config =
-            parse_config("[control]\nuid = 990\n[public_socket]\nenabled = false\n").unwrap();
+        let config = parse_config("[control]\nuid = 990\n").unwrap();
         assert_eq!(
             config.control,
-            Some(ControlConfig {
+            ControlConfig {
                 socket: DEFAULT_SOCKET.into(),
                 uid: 990
-            })
+            }
         );
         let config = parse_config("[control]\nuid = 1\nsocket = \"/tmp/c.sock\"\n").unwrap();
-        assert_eq!(config.control.unwrap().socket, PathBuf::from("/tmp/c.sock"));
+        assert_eq!(config.control.socket, PathBuf::from("/tmp/c.sock"));
     }
 
     #[test]
     fn managed_mode_rejects_apps_and_public_socket() {
-        for text in [
-            "[[apps]]\ncommand = \"/bin/true\"\n",
-            "[public_socket]\nenabled = true\n",
-            "[control]\nuid = 1\n[[apps]]\ncommand = \"/bin/true\"\n",
-            "[control]\nuid = 1\n[public_socket]\nenabled = true\n",
-            "[public_socket]\nenabled = false\n",
-            "[control]\n",
-            "[control]\nuid = 1\nbogus = 2\n",
+        for (text, needle) in [
+            ("apps = []\n", "apps"),
+            ("[control]\nuid = 1\napps = []\n", "apps"),
+            ("[[apps]]\ncommand = \"/bin/true\"\n", "apps"),
+            (
+                "[control]\nuid = 1\n[[apps]]\ncommand = \"/bin/true\"\n",
+                "apps",
+            ),
+            ("[public_socket]\nenabled = true\n", "public_socket"),
+            ("[public_socket]\nenabled = false\n", "public_socket"),
+            (
+                "[control]\nuid = 1\n[public_socket]\nenabled = true\n",
+                "public_socket",
+            ),
+            (
+                "[control]\nuid = 1\n[public_socket]\nenabled = false\n",
+                "public_socket",
+            ),
+            ("", "[control]"),
+            ("[recovery]\nstop_flag = \"/t/s\"\n", "[control]"),
+            ("[control]\n", "uid"),
+            ("[control]\nuid = 1\nbogus = 2\n", "bogus"),
         ] {
-            assert!(parse_config(text).is_err(), "{text}");
+            let err = parse_config(text).unwrap_err();
+            assert!(
+                err.contains(needle),
+                "expected {needle:?} in {err:?} for {text:?}"
+            );
         }
     }
 
@@ -279,29 +259,17 @@ mod tests {
 socket = \"/run/albox-compositor/control.sock\"
 uid = 1501
 
-[public_socket]
-enabled = false
-
 [recovery]
 stop_flag = \"/run/albox/stop\"
 ";
         let config = parse_config(text).unwrap();
         assert_eq!(
             config.control,
-            Some(ControlConfig {
+            ControlConfig {
                 socket: PathBuf::from("/run/albox-compositor/control.sock"),
                 uid: 1501,
-            })
+            }
         );
         assert_eq!(config.recovery.1, PathBuf::from("/run/albox/stop"));
-    }
-
-    #[test]
-    fn loads_image_default_apps_empty_config() {
-        let text = "\
-# Default albox-compositor config: starts no apps; the launcher is dispatched via albox-dispatcher.
-apps = []
-";
-        assert_eq!(parse_config(text).unwrap(), Config::default());
     }
 }
