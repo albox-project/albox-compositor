@@ -529,12 +529,12 @@ Copy this block to the end of the matching area:
 ### The first CI runs failed
 
 - **Symptom:** clippy failed, and then the build could not find `xkbcommon`.
-- **Cause:** CI uses the newest stable Rust, and its clippy reported
+- **Cause:** CI used the newest stable Rust at the time, and its clippy reported
   `drain_collect`. The CI machine also had no `libxkbcommon-dev`.
-- **Solution:** fix the code (4fd32fc) and install the package (9b57675). A new
-  Rust release can bring new clippy errors again.
+- **Solution:** fix the code (4fd32fc) and install the package (9b57675). CI now
+  pins Rust `1.98.1`, so new clippy errors arrive only when the pin is bumped.
 - **Status:** solved.
-- **Proof:** CI passes on 9b57675. CI now pins Rust `1.98.1`.
+- **Proof:** CI passes on 9b57675.
 
 ### clippy fails with the `host` feature
 
@@ -550,12 +550,13 @@ Copy this block to the end of the matching area:
 ### CI fails with "items after a test module"
 
 - **Symptom:** CI fails at the clippy step, although the code did not change.
-- **Cause:** CI uses the newest stable Rust. Clippy in Rust 1.101 rejects a test
-  module that is not at the end of its file, and `flip_tests` was in the middle
-  of `state.rs`.
+- **Cause:** CI used the newest stable Rust at the time. Clippy in Rust 1.101
+  rejects a test module that is not at the end of its file, and `flip_tests` was
+  in the middle of `state.rs`.
 - **Solution:** move `flip_tests` to the end of the file. Keep test modules last.
+  CI now pins Rust `1.98.1`.
 - **Status:** solved.
-- **Proof:** the three CI commands pass with Rust 1.101. CI now pins Rust `1.98.1`.
+- **Proof:** the three CI commands pass with Rust 1.101.
 
 ### `host` feature fails to compile in `winit.rs`
 
