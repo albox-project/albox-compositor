@@ -160,13 +160,14 @@ fn shutdown_case(signal: i32, tag: &str, slot: u32) {
     let Some(x) = display(&mut reaper, &scratch.0, slot) else {
         panic!("no display and Xvfb unavailable");
     };
+    let bus = scratch.0.join("ipc-broker.sock");
     let control = scratch.0.join("control.sock");
     let config = scratch.0.join("compositor.toml");
     fs::write(
         &config,
         format!(
-            "[control]\nsocket = \"{}\"\nuid = {}\n",
-            control.display(),
+            "[control]\nbus = \"{}\"\nbroker_uid = {}\n",
+            bus.display(),
             unsafe { getuid() }
         ),
     )
@@ -177,7 +178,11 @@ fn shutdown_case(signal: i32, tag: &str, slot: u32) {
         "no MANAGED_MODE:\n{}",
         run.log()
     );
-    assert!(control.exists(), "control socket missing:\n{}", run.log());
+    assert!(
+        !control.exists(),
+        "control.sock must not exist:\n{}",
+        run.log()
+    );
     use std::os::unix::fs::FileTypeExt;
     let wayland_sockets: Vec<_> = fs::read_dir(scratch.0.join("run"))
         .unwrap()
@@ -247,7 +252,7 @@ fn rejected_deprecated_and_missing_control_configs_exit_three() {
     config_fatal("apps", Some("apps = []\n"), "CONFIG_INVALID", Some("apps"));
     config_fatal(
         "public-socket",
-        Some("[control]\nuid = 1\n[public_socket]\nenabled = false\n"),
+        Some("[control]\n[public_socket]\nenabled = false\n"),
         "CONFIG_INVALID",
         Some("public_socket"),
     );

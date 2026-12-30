@@ -197,9 +197,11 @@ has been done for this commit: board proof is unverified.
 
 The compositor runs in managed mode only and starts no apps. Configuration is read from
 `/etc/albox-compositor/compositor.toml` (override the path with `ALBOX_COMPOSITOR_CONFIG`).
-`[control]` (`socket`, default `/run/albox-compositor/control.sock`, and required `uid`) is
-required so the control peer can mint Wayland clients; `[recovery]` (`chord`, `stop_flag`) is
-optional and the recovery chord is always armed by default.
+`[control]` (`bus`, default `/run/albox/ipc-broker.sock`, and optional `broker_uid`) is
+required so the compositor can connect to the IPC broker bus as
+`com.albox.system.compositor`; legacy `socket` and `uid` keys are rejected.
+`[recovery]` (`chord`, `stop_flag`) is optional and the recovery chord is always
+armed by default.
 
 Deprecated `apps` and `[public_socket]` fields, missing `[control]`, and unknown fields are
 rejected with `CONFIG_INVALID` and exit status 3. Launcher override environment variables

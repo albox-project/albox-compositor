@@ -4,7 +4,7 @@ use std::env;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::control::{ControlConfig, DEFAULT_SOCKET};
+use crate::control::{ControlConfig, DEFAULT_BUS};
 use albox_compositor_core::{AlboxState, Chord, Recovery, DEFAULT_CHORD, DEFAULT_STOP_FLAG};
 use serde::Deserialize;
 use smithay::backend::input::KeyState;
@@ -76,8 +76,8 @@ struct RecoverySection {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ControlSection {
-    socket: Option<PathBuf>,
-    uid: u32,
+    bus: Option<PathBuf>,
+    broker_uid: Option<u32>,
 }
 
 /// Parses the config text for managed mode.
@@ -87,8 +87,8 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         .control
         .ok_or_else(|| "[control] is required".to_string())?;
     let control = ControlConfig {
-        socket: section.socket.unwrap_or_else(|| DEFAULT_SOCKET.into()),
-        uid: section.uid,
+        bus: section.bus.unwrap_or_else(|| DEFAULT_BUS.into()),
+        broker_uid: section.broker_uid,
     };
     let recovery = match file.recovery {
         Some(section) => (
@@ -131,11 +131,16 @@ pub fn load() -> Result<Config, ConfigError> {
             return Err(ConfigError::Invalid);
         }
     };
-    println!(
-        "CONTROL_CONFIG socket={} uid={}",
-        config.control.socket.display(),
-        config.control.uid
-    );
+    match config.control.broker_uid {
+        Some(uid) => println!(
+            "CONTROL_CONFIG bus={} broker_uid={uid}",
+            config.control.bus.display()
+        ),
+        None => println!(
+            "CONTROL_CONFIG bus={} broker_uid=file",
+            config.control.bus.display()
+        ),
+    }
     Ok(config)
 }
 
@@ -162,18 +167,17 @@ mod tests {
     fn recovery_config_is_managed_default_or_explicit() {
         let missing = parse_config("").unwrap_err();
         assert!(missing.contains("[control] is required"), "{missing}");
-        let managed = parse_config("[control]\nuid=1").unwrap().recovery;
+        let managed = parse_config("[control]").unwrap().recovery;
         assert_eq!(managed.1, PathBuf::from(DEFAULT_STOP_FLAG));
         let explicit = parse_config(
-            "[control]\nuid=1\n[recovery]\nchord=\"ctrl+alt+shift+key116\"\nstop_flag=\"/t/s\"",
+            "[control]\n[recovery]\nchord=\"ctrl+alt+shift+key116\"\nstop_flag=\"/t/s\"",
         )
         .unwrap()
         .recovery;
         assert_eq!(explicit.1, PathBuf::from("/t/s"));
-        let bogus_chord =
-            parse_config("[control]\nuid = 1\n[recovery]\nchord = \"bogus\"").unwrap_err();
+        let bogus_chord = parse_config("[control]\n[recovery]\nchord = \"bogus\"").unwrap_err();
         assert!(!bogus_chord.contains("[control]"), "{bogus_chord}");
-        assert!(parse_config("[control]\nuid = 1\n[recovery]\nx=1").is_err());
+        assert!(parse_config("[control]\n[recovery]\nx=1").is_err());
     }
 
     #[test]
@@ -207,42 +211,46 @@ mod tests {
 
     #[test]
     fn control_section_selects_managed_mode() {
-        let config = parse_config("[control]\nuid = 990\n").unwrap();
+        let config = parse_config("[control]\n").unwrap();
         assert_eq!(
             config.control,
             ControlConfig {
-                socket: DEFAULT_SOCKET.into(),
-                uid: 990
+                bus: DEFAULT_BUS.into(),
+                broker_uid: None,
             }
         );
-        let config = parse_config("[control]\nuid = 1\nsocket = \"/tmp/c.sock\"\n").unwrap();
-        assert_eq!(config.control.socket, PathBuf::from("/tmp/c.sock"));
+        let config = parse_config("[control]\nbus = \"/tmp/b.sock\"\nbroker_uid = 990\n").unwrap();
+        assert_eq!(
+            config.control,
+            ControlConfig {
+                bus: PathBuf::from("/tmp/b.sock"),
+                broker_uid: Some(990),
+            }
+        );
     }
 
     #[test]
     fn managed_mode_rejects_apps_and_public_socket() {
         for (text, needle) in [
             ("apps = []\n", "apps"),
-            ("[control]\nuid = 1\napps = []\n", "apps"),
+            ("[control]\napps = []\n", "apps"),
             ("[[apps]]\ncommand = \"/bin/true\"\n", "apps"),
-            (
-                "[control]\nuid = 1\n[[apps]]\ncommand = \"/bin/true\"\n",
-                "apps",
-            ),
+            ("[control]\n[[apps]]\ncommand = \"/bin/true\"\n", "apps"),
             ("[public_socket]\nenabled = true\n", "public_socket"),
             ("[public_socket]\nenabled = false\n", "public_socket"),
             (
-                "[control]\nuid = 1\n[public_socket]\nenabled = true\n",
+                "[control]\n[public_socket]\nenabled = true\n",
                 "public_socket",
             ),
             (
-                "[control]\nuid = 1\n[public_socket]\nenabled = false\n",
+                "[control]\n[public_socket]\nenabled = false\n",
                 "public_socket",
             ),
             ("", "[control]"),
             ("[recovery]\nstop_flag = \"/t/s\"\n", "[control]"),
-            ("[control]\n", "uid"),
-            ("[control]\nuid = 1\nbogus = 2\n", "bogus"),
+            ("[control]\nsocket = \"/tmp/c.sock\"\n", "socket"),
+            ("[control]\nuid = 1\n", "uid"),
+            ("[control]\nbogus = 2\n", "bogus"),
         ] {
             let err = parse_config(text).unwrap_err();
             assert!(
@@ -256,8 +264,7 @@ mod tests {
     fn loads_image_session_config_shape() {
         let text = "\
 [control]
-socket = \"/run/albox-compositor/control.sock\"
-uid = 1501
+bus = \"/run/albox/ipc-broker.sock\"
 
 [recovery]
 stop_flag = \"/run/albox/stop\"
@@ -266,8 +273,8 @@ stop_flag = \"/run/albox/stop\"
         assert_eq!(
             config.control,
             ControlConfig {
-                socket: PathBuf::from("/run/albox-compositor/control.sock"),
-                uid: 1501,
+                bus: PathBuf::from("/run/albox/ipc-broker.sock"),
+                broker_uid: None,
             }
         );
         assert_eq!(config.recovery.1, PathBuf::from("/run/albox/stop"));

@@ -1,23 +1,33 @@
-//! Development helper: mint one Wayland client fd over the compositor control socket,
-//! run a program with `WAYLAND_SOCKET=3`, and keep the control socket open until it exits.
+//! Development helper: mint one Wayland client fd over the IPC broker bus,
+//! run a program with `WAYLAND_SOCKET=3`, and wait for it to exit.
 
 use std::env;
+use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use albox_ipc::broker::{read_broker_uid, Broker, BrokerConfig, BROKER_UID_FILE, DISPATCHER_ID};
+use albox_ipc::{BusClient, Error as IpcError};
+
+const DEFAULT_BUS: &str = "/run/albox/ipc-broker.sock";
+const COMPOSITOR_ID: &str = "com.albox.system.compositor";
 
 fn usage() -> ! {
     eprintln!(
-        "usage: mint-run --socket <path> --label <label> --kind <kind> -- <program> [args...]"
+        "usage: mint-run [--bus <path>] [--broker-uid <uid>] [--in-process-broker] --label <label> --kind <kind> -- <program> [args...]"
     );
     std::process::exit(2);
 }
 
 struct Args {
-    socket: PathBuf,
+    bus: PathBuf,
+    broker_uid: Option<u32>,
+    in_process_broker: bool,
     label: String,
     kind: String,
     program: String,
@@ -25,13 +35,20 @@ struct Args {
 }
 
 fn parse_args() -> Args {
-    let mut socket = None;
+    let mut bus = PathBuf::from(DEFAULT_BUS);
+    let mut broker_uid = None;
+    let mut in_process_broker = false;
     let mut label = None;
     let mut kind = None;
     let mut iter = env::args().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--socket" => socket = Some(PathBuf::from(iter.next().unwrap_or_else(|| usage()))),
+            "--bus" => bus = PathBuf::from(iter.next().unwrap_or_else(|| usage())),
+            "--broker-uid" => {
+                let raw = iter.next().unwrap_or_else(|| usage());
+                broker_uid = Some(raw.parse::<u32>().unwrap_or_else(|_| usage()));
+            }
+            "--in-process-broker" => in_process_broker = true,
             "--label" => label = Some(iter.next().unwrap_or_else(|| usage())),
             "--kind" => kind = Some(iter.next().unwrap_or_else(|| usage())),
             "--" => break,
@@ -43,7 +60,9 @@ fn parse_args() -> Args {
     };
     let args: Vec<String> = iter.collect();
     Args {
-        socket: socket.unwrap_or_else(|| usage()),
+        bus,
+        broker_uid,
+        in_process_broker,
         label: label.unwrap_or_else(|| usage()),
         kind: kind.unwrap_or_else(|| usage()),
         program,
@@ -51,33 +70,90 @@ fn parse_args() -> Args {
     }
 }
 
+fn my_uid() -> u32 {
+    // SAFETY: getuid never fails.
+    unsafe { libc::getuid() }
+}
+
+fn write_file_0644(path: &std::path::Path, content: &str) -> io::Result<()> {
+    fs::write(path, content)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
+    Ok(())
+}
+
+fn start_in_process_broker(
+    bus: &std::path::Path,
+) -> Result<(Broker, tempfile::TempDir), Box<dyn std::error::Error>> {
+    let uid = my_uid();
+    let dir = tempfile::tempdir()?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))?;
+    let identity_dir = dir.path().join("identity.d");
+    let interface_dir = dir.path().join("interfaces");
+    let acl_dir = dir.path().join("acl.d");
+    for d in [&identity_dir, &interface_dir, &acl_dir] {
+        fs::create_dir_all(d)?;
+        fs::set_permissions(d, fs::Permissions::from_mode(0o755))?;
+    }
+    write_file_0644(
+        &identity_dir.join("com.albox.system.dispatcher.toml"),
+        &format!("id = \"{DISPATCHER_ID}\"\nexe = \"/bin/true\"\nuid = {uid}\n"),
+    )?;
+    write_file_0644(
+        &identity_dir.join("com.albox.system.compositor.toml"),
+        &format!("id = \"{COMPOSITOR_ID}\"\nexe = \"/bin/true\"\nuid = {uid}\n"),
+    )?;
+    write_file_0644(
+        &interface_dir.join("com.albox.system.compositor.interface.toml"),
+        include_str!("../../../files/albox-ipc/com.albox.system.compositor.interface.toml"),
+    )?;
+    write_file_0644(
+        &acl_dir.join("com.albox.system.compositor.acl.toml"),
+        include_str!("../../../files/albox-ipc/com.albox.system.compositor.acl.toml"),
+    )?;
+    let mut cfg = BrokerConfig::new(bus, &identity_dir);
+    cfg.interface_dir = Some(interface_dir);
+    cfg.acl_dir = Some(acl_dir);
+    cfg.root_uid = uid;
+    cfg.trusted_owner = uid;
+    let broker = Broker::start(cfg)?;
+    Ok((broker, dir))
+}
+
 fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let args = parse_args();
-    let mut client = albox_ipc::Client::connect(&args.socket, Duration::from_secs(5))?;
-    let ready = client.recv_event()?;
-    if ready.message.op != "ready" {
-        return Err(format!("expected ready event, got {}", ready.message.op).into());
-    }
-    let got = client.request(
-        "mint_client",
-        serde_json::json!({ "label": args.label, "kind": args.kind }),
-    )?;
-    if got.message.kind != albox_ipc::Kind::Reply {
-        let code = got
-            .message
-            .payload
-            .get("code")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
-        let message = got
-            .message
-            .payload
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        eprintln!("mint_client refused: {code}: {message}");
-        return Ok(1);
-    }
+    let _broker_guard = if args.in_process_broker {
+        Some(start_in_process_broker(&args.bus)?)
+    } else {
+        None
+    };
+    let broker_uid = match args.broker_uid {
+        Some(uid) => uid,
+        None if args.in_process_broker => my_uid(),
+        None => read_broker_uid(BROKER_UID_FILE, 0)?,
+    };
+    let mut client =
+        BusClient::connect(&args.bus, DISPATCHER_ID, Duration::from_secs(5), broker_uid)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let got = loop {
+        match client.request_with_fd(
+            COMPOSITOR_ID,
+            "mint_client",
+            serde_json::json!({ "label": args.label, "kind": args.kind }),
+            Duration::from_secs(2),
+        ) {
+            Ok(got) => break got,
+            Err(IpcError::Remote { code, .. })
+                if code == "target_unavailable" && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(IpcError::Remote { code, message }) => {
+                eprintln!("mint_client refused: {code}: {message}");
+                return Ok(1);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
     let fd = got.fd.ok_or("mint_client reply carried no fd")?;
     let raw = fd.as_raw_fd();
 
@@ -103,6 +179,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     drop(fd);
     let status = child.wait()?;
     drop(client);
+    if let Some((broker, _dir)) = _broker_guard {
+        broker.shutdown();
+    }
 
     Ok(match status.code() {
         Some(code) => code,

@@ -1,33 +1,40 @@
-//! Managed-mode control socket (see docs/control.md).
+//! Managed-mode control over the IPC broker bus (see docs/control.md).
 //!
-//! One trusted peer (the dispatcher, identified by SO_PEERCRED uid only) holds
-//! the control connection. It mints labelled Wayland clients over it; when it
-//! disconnects every minted client is dropped and the compositor returns to
-//! "waiting for control". The module is backend independent: the backend calls
-//! [`Control::pump`] from its event loop with the display handle and state.
+//! No direct `control.sock` is created. A dedicated worker thread owns a
+//! [`ReconnectingBus`] registered as `com.albox.system.compositor` and forwards
+//! incoming requests to the compositor event loop over a [`calloop::channel`].
+//! Broker restarts and dispatcher disconnects close zero Wayland clients and
+//! never free the launcher slot.
 
-use std::os::fd::{AsFd, AsRawFd};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use albox_compositor_core::AlboxState;
-use albox_ipc::{Connection, Error as IpcError, Server};
+use albox_ipc::broker::{read_broker_uid, BROKER_UID_FILE, DISPATCHER_ID};
+use albox_ipc::{
+    ConnectState, Error as IpcError, Kind as FrameKind, Message, ReconnectPolicy, ReconnectingBus,
+};
 use serde_json::{json, Value};
-use smithay::reexports::wayland_server::backend::{ClientId, DisconnectReason};
+use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::DisplayHandle;
 
-pub const DEFAULT_SOCKET: &str = "/run/albox-compositor/control.sock";
-const IO_TIMEOUT: Duration = Duration::from_secs(2);
+pub const COMPOSITOR_ID: &str = "com.albox.system.compositor";
+pub const DEFAULT_BUS: &str = "/run/albox/ipc-broker.sock";
 const MAX_LABEL: usize = 64;
+const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+const SLICE: Duration = Duration::from_millis(25);
+const RECV_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlConfig {
-    pub socket: PathBuf,
-    /// The only uid allowed to connect (checked via SO_PEERCRED).
-    pub uid: u32,
+    pub bus: PathBuf,
+    /// Optional override for tests; `None` reads `BROKER_UID_FILE` owned by uid 0.
+    pub broker_uid: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,45 +43,61 @@ enum Kind {
     App,
 }
 
-struct Session {
-    conn: Connection,
-    /// Minted clients with a handle on the compositor end of their socket:
-    /// the wayland backend only frees a killed client on its next socket event,
-    /// so reset also shuts the socket down to deliver one (and EOF to the peer).
-    minted: Vec<(ClientId, UnixStream)>,
-    launcher: Option<ClientId>,
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::Launcher => "launcher",
+            Kind::App => "app",
+        }
+    }
+}
+
+pub struct BusRequest {
+    message: Message,
+    reply: mpsc::SyncSender<BusReply>,
+}
+
+enum BusReply {
+    Ok(Value),
+    Fd { payload: Value, fd: OwnedFd },
+    Error { code: &'static str, message: String },
 }
 
 pub struct Control {
-    server: Server,
-    uid: u32,
     epoch: u64,
-    session: Option<Session>,
+    minted: Vec<(ClientId, String, Kind)>,
+    launcher: Option<ClientId>,
+    rx: Option<calloop::channel::Channel<BusRequest>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Control {
-    pub fn bind(config: &ControlConfig) -> std::io::Result<Self> {
-        let dir = config.socket.parent().filter(|d| !d.as_os_str().is_empty());
-        if let Some(dir) = dir {
-            if !dir.exists() {
-                std::fs::create_dir_all(dir)?;
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750))?;
-            }
-        }
-        remove_stale_socket(&config.socket)?;
-        let server = Server::bind(&config.socket, IO_TIMEOUT).map_err(to_io)?;
-        std::fs::set_permissions(&config.socket, std::fs::Permissions::from_mode(0o600))?;
-        // One epoch per compositor start; reconnects within it see the same value.
+    pub fn start(config: &ControlConfig) -> std::io::Result<Self> {
+        let broker_uid = match config.broker_uid {
+            Some(uid) => uid,
+            None => read_broker_uid(BROKER_UID_FILE, 0)?,
+        };
+        // One epoch per compositor start; broker reconnects within it see the same value.
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         let epoch = nanos ^ (u64::from(std::process::id()) << 48) | 1;
+        let (tx, rx) = calloop::channel::channel::<BusRequest>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let bus_path = config.bus.clone();
+        let worker = thread::Builder::new()
+            .name("albox-control-bus".into())
+            .spawn(move || bus_loop(bus_path, broker_uid, tx, worker_stop))?;
         Ok(Self {
-            server,
-            uid: config.uid,
             epoch,
-            session: None,
+            minted: Vec::new(),
+            launcher: None,
+            rx: Some(rx),
+            stop,
+            worker: Some(worker),
         })
     }
 
@@ -82,193 +105,265 @@ impl Control {
         self.epoch
     }
 
-    #[cfg(test)]
-    pub fn connected(&self) -> bool {
-        self.session.is_some()
+    /// Moves the request channel out so a calloop backend can register it directly.
+    #[cfg_attr(feature = "host", allow(dead_code))]
+    pub fn take_channel(&mut self) -> Option<calloop::channel::Channel<BusRequest>> {
+        self.rx.take()
     }
 
-    /// Service the control socket without blocking: handle a pending request or
-    /// disconnect on the live session, then accept a new connection if none.
+    /// Handles one request delivered by the bus worker thread.
+    pub fn handle_request_msg(
+        &mut self,
+        req: BusRequest,
+        dh: &mut DisplayHandle,
+        state: &mut AlboxState,
+    ) {
+        let reply = self.handle_request(&req.message, dh, state);
+        // If the worker timed out or exited, OwnedFd drops here and Wayland sees EOF.
+        let _ = req.reply.send(reply);
+    }
+
+    /// Prunes disconnected clients and drains any queued requests (when `rx` is still owned).
     pub fn pump(&mut self, dh: &mut DisplayHandle, state: &mut AlboxState) {
         self.prune_disconnected(state);
-        while let Some(session) = &self.session {
-            if !readable(session.conn.stream().as_fd().as_raw_fd()) {
-                break;
-            }
-            match self.handle_request(dh, state) {
-                Ok(()) => {}
-                Err(_) => {
-                    self.reset(dh, state);
-                    break;
-                }
-            }
-        }
-        if self.session.is_none() {
-            self.accept_one();
+        while let Some(req) = self.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.handle_request_msg(req, dh, state);
         }
     }
 
     /// Forget minted clients after Wayland has processed their disconnects.
     fn prune_disconnected(&mut self, state: &mut AlboxState) {
         state.drain_disconnects();
-        if let Some(session) = &mut self.session {
-            for (id, _) in &session.minted {
-                if state.client_label(id).is_none() {
-                    println!("CONTROL_CLIENT_DISCONNECTED id={id:?}");
-                }
-            }
-            session
-                .minted
-                .retain(|(id, _)| state.client_label(id).is_some());
-            if session
-                .launcher
-                .as_ref()
-                .is_some_and(|id| state.client_label(id).is_none())
-            {
-                session.launcher = None;
+        for (id, _, _) in &self.minted {
+            if state.client_label(id).is_none() {
+                println!("CONTROL_CLIENT_DISCONNECTED id={id:?}");
             }
         }
-    }
-
-    fn accept_one(&mut self) {
-        let Ok(conn) = self.server.accept(Duration::from_millis(1)) else {
-            return;
-        };
-        // SO_PEERCRED is the only identity; a foreign uid gets no event at all.
-        if conn.peer().uid != self.uid {
-            return;
-        }
-        if conn
-            .send_event("ready", json!({ "epoch": self.epoch }))
-            .is_err()
+        self.minted
+            .retain(|(id, _, _)| state.client_label(id).is_some());
+        if self
+            .launcher
+            .as_ref()
+            .is_some_and(|id| state.client_label(id).is_none())
         {
-            return;
+            self.launcher = None;
         }
-        self.session = Some(Session {
-            conn,
-            minted: Vec::new(),
-            launcher: None,
-        });
     }
 
     fn handle_request(
         &mut self,
+        msg: &Message,
         dh: &mut DisplayHandle,
         state: &mut AlboxState,
-    ) -> Result<(), IpcError> {
-        let session = self.session.as_mut().expect("session checked by caller");
-        let got = session.conn.receive()?;
-        let msg = got.message;
-        // Requests carry no fd; a stray one is closed on drop.
+    ) -> BusReply {
+        self.prune_disconnected(state);
+        if msg.from.as_deref() != Some(DISPATCHER_ID) {
+            return BusReply::Error {
+                code: "permission_denied",
+                message: "caller must be dispatcher".into(),
+            };
+        }
         match msg.op.as_str() {
+            "list_clients" => {
+                let clients: Vec<Value> = self
+                    .minted
+                    .iter()
+                    .map(|(_, label, kind)| {
+                        json!({
+                            "label": label,
+                            "kind": kind.as_str(),
+                        })
+                    })
+                    .collect();
+                BusReply::Ok(json!({
+                    "epoch": self.epoch,
+                    "clients": clients,
+                }))
+            }
             "mint_client" => match parse_mint(&msg.payload) {
-                Err(why) => session
-                    .conn
-                    .reply_error(msg.id, &msg.op, "bad_request", why),
-                Ok((_, Kind::Launcher)) if session.launcher.is_some() => session.conn.reply_error(
-                    msg.id,
-                    &msg.op,
-                    "launcher_exists",
-                    "a launcher is already minted",
-                ),
-                Ok((label, _)) if state.label_in_use(&label) => session.conn.reply_error(
-                    msg.id,
-                    &msg.op,
-                    "duplicate_label",
-                    "label is already minted",
-                ),
+                Err(why) => BusReply::Error {
+                    code: "bad_request",
+                    message: why.into(),
+                },
+                Ok((_, Kind::Launcher)) if self.launcher.is_some() => BusReply::Error {
+                    code: "launcher_exists",
+                    message: "a launcher is already minted".into(),
+                },
+                Ok((label, _)) if state.label_in_use(&label) => BusReply::Error {
+                    code: "duplicate_label",
+                    message: "label is already minted".into(),
+                },
                 Ok((label, kind)) => {
                     let (ours, theirs) = match UnixStream::pair() {
                         Ok(pair) => pair,
                         Err(e) => {
-                            return session.conn.reply_error(
-                                msg.id,
-                                &msg.op,
-                                "internal",
-                                &e.to_string(),
-                            )
-                        }
-                    };
-                    let keep = match ours.try_clone() {
-                        Ok(keep) => keep,
-                        Err(e) => {
-                            return session.conn.reply_error(
-                                msg.id,
-                                &msg.op,
-                                "internal",
-                                &e.to_string(),
-                            )
+                            return BusReply::Error {
+                                code: "internal",
+                                message: e.to_string(),
+                            }
                         }
                     };
                     let client = match dh.insert_client(ours, Arc::new(state.client_state())) {
                         Ok(client) => client,
                         Err(e) => {
-                            return session.conn.reply_error(
-                                msg.id,
-                                &msg.op,
-                                "internal",
-                                &e.to_string(),
-                            )
+                            return BusReply::Error {
+                                code: "internal",
+                                message: e.to_string(),
+                            }
                         }
                     };
                     let id = client.id();
-                    if let Err(e) =
-                        session
-                            .conn
-                            .reply(msg.id, &msg.op, json!({}), Some(theirs.as_fd()))
-                    {
-                        kill(dh, &id, &keep);
-                        return Err(e);
-                    }
-                    println!(
-                        "CONTROL_MINT_CLIENT label={label} kind={}",
-                        match kind {
-                            Kind::Launcher => "launcher",
-                            Kind::App => "app",
-                        }
-                    );
-                    state.label_client(id.clone(), label);
+                    println!("CONTROL_MINT_CLIENT label={label} kind={}", kind.as_str());
+                    state.label_client(id.clone(), label.clone());
                     if kind == Kind::Launcher {
                         state.trust_launcher(id.clone());
-                        session.launcher = Some(id.clone());
+                        self.launcher = Some(id.clone());
                     }
-                    session.minted.push((id, keep));
-                    Ok(())
+                    self.minted.push((id, label, kind));
+                    BusReply::Fd {
+                        payload: json!({}),
+                        fd: OwnedFd::from(theirs),
+                    }
                 }
             },
             "activate_app" => match msg.payload.get("label").and_then(Value::as_str) {
                 Some(label) if parse_mint(&json!({"label": label, "kind": "app"})).is_ok() => {
                     match state.activate_app(label) {
-                        Ok(()) => session.conn.reply(msg.id, &msg.op, json!({}), None),
-                        Err(reason) => session.conn.reply_error(msg.id, &msg.op, reason, reason),
+                        Ok(()) => BusReply::Ok(json!({})),
+                        Err(reason) => BusReply::Error {
+                            code: reason,
+                            message: reason.into(),
+                        },
                     }
                 }
-                _ => session
-                    .conn
-                    .reply_error(msg.id, &msg.op, "bad_request", "invalid label"),
+                _ => BusReply::Error {
+                    code: "bad_request",
+                    message: "invalid label".into(),
+                },
             },
-            _ => session
-                .conn
-                .reply_error(msg.id, &msg.op, "unknown_op", "unknown op"),
-        }
-    }
-
-    /// Control went away: drop every minted client, free the launcher slot.
-    fn reset(&mut self, dh: &mut DisplayHandle, state: &mut AlboxState) {
-        if let Some(session) = self.session.take() {
-            for (id, sock) in &session.minted {
-                kill(dh, id, sock);
-            }
-            state.clear_launcher();
-            state.drain_disconnects();
+            _ => BusReply::Error {
+                code: "unknown_op",
+                message: "unknown op".into(),
+            },
         }
     }
 }
 
-fn kill(dh: &mut DisplayHandle, id: &ClientId, sock: &UnixStream) {
-    dh.backend_handle()
-        .kill_client(id.clone(), DisconnectReason::ConnectionClosed);
-    let _ = sock.shutdown(std::net::Shutdown::Both);
+impl Drop for Control {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.rx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn sleep_stop(dur: Duration, stop: &AtomicBool) {
+    let deadline = Instant::now() + dur;
+    while !stop.load(Ordering::SeqCst) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let step = (deadline - now).min(SLICE);
+        thread::sleep(step);
+    }
+}
+
+fn bus_loop(
+    path: PathBuf,
+    broker_uid: u32,
+    tx: calloop::channel::Sender<BusRequest>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut bus =
+        ReconnectingBus::new(&path, COMPOSITOR_ID, broker_uid, ReconnectPolicy::default());
+    let mut last_state: Option<Result<(), String>> = None;
+    let log_connected = |last: &mut Option<Result<(), String>>| {
+        if *last != Some(Ok(())) {
+            println!("CONTROL_BUS_CONNECTED");
+            *last = Some(Ok(()));
+        }
+    };
+    let log_error = |last: &mut Option<Result<(), String>>, err: String| {
+        if last.as_ref() != Some(&Err(err.clone())) {
+            eprintln!("CONTROL_BUS_ERROR {err}");
+            *last = Some(Err(err));
+        }
+    };
+
+    while !stop.load(Ordering::SeqCst) {
+        match bus.ensure_connected() {
+            Ok(ConnectState::Connected | ConnectState::Reconnected) => {
+                log_connected(&mut last_state);
+            }
+            Ok(ConnectState::AlreadyConnected) => {}
+            Ok(ConnectState::Backoff(rem)) => {
+                sleep_stop(rem, &stop);
+                continue;
+            }
+            Err(err) => {
+                log_error(&mut last_state, err.to_string());
+                let wait = bus.retry_after().unwrap_or(Duration::from_secs(1));
+                sleep_stop(wait, &stop);
+                continue;
+            }
+        }
+
+        match bus.recv(RECV_TIMEOUT) {
+            Err(IpcError::Timeout) => continue,
+            Err(err) => {
+                log_error(&mut last_state, err.to_string());
+                continue;
+            }
+            Ok((generation, msg)) => {
+                if msg.kind != FrameKind::Request {
+                    continue;
+                }
+                let (reply_tx, reply_rx) = mpsc::sync_channel::<BusReply>(1);
+                if tx
+                    .send(BusRequest {
+                        message: msg.clone(),
+                        reply: reply_tx,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                let deadline = Instant::now() + REPLY_TIMEOUT;
+                let reply = loop {
+                    if stop.load(Ordering::SeqCst) {
+                        break None;
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break None;
+                    }
+                    match reply_rx.recv_timeout((deadline - now).min(SLICE)) {
+                        Ok(reply) => break Some(reply),
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+                    }
+                };
+                if let Some(reply) = reply {
+                    match reply {
+                        BusReply::Ok(payload) => {
+                            let _ = bus.reply(generation, &msg, payload);
+                        }
+                        BusReply::Error { code, message } => {
+                            let _ = bus.reply_error(generation, &msg, code, &message);
+                        }
+                        BusReply::Fd { payload, fd } => {
+                            let _ = bus.reply_with_fd(generation, &msg, payload, Some(fd.as_fd()));
+                            drop(fd);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bus.disconnect();
 }
 
 fn parse_mint(payload: &Value) -> Result<(String, Kind), &'static str> {
@@ -292,81 +387,99 @@ fn parse_mint(payload: &Value) -> Result<(String, Kind), &'static str> {
     Ok((label.to_owned(), kind))
 }
 
-fn readable(fd: i32) -> bool {
-    let mut pfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one valid pollfd; zero timeout never blocks.
-    unsafe { libc::poll(&mut pfd, 1, 0) > 0 }
-}
-
-/// A leftover socket file from a previous start is removed; a live one is not.
-fn remove_stale_socket(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-        Ok(meta) if meta.file_type().is_socket() => {
-            if UnixStream::connect(path).is_ok() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AddrInUse,
-                    "control socket is in use by another compositor",
-                ));
-            }
-            std::fs::remove_file(path)
-        }
-        Ok(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "control socket path exists and is not a socket",
-        )),
-    }
-}
-
-fn to_io(e: IpcError) -> std::io::Error {
-    std::io::Error::other(e.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use albox_compositor_core::SharedState;
-    use albox_ipc::Client;
+    use albox_compositor_core::{Chord, Recovery, SharedState};
+    use albox_ipc::broker::{Broker, BrokerConfig};
+    use albox_ipc::BusClient;
+    use smithay::backend::input::KeyState;
     use smithay::reexports::wayland_server::Display;
-    use std::io::Read;
-    use std::os::fd::OwnedFd;
-    use std::sync::mpsc;
-    use std::thread;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
 
-    struct Rig {
-        display: Display<AlboxState>,
-        state: AlboxState,
-        control: Control,
-        path: PathBuf,
-        _dir: tempfile::TempDir,
-    }
+    const OTHER_ID: &str = "com.albox.system.other";
 
     fn my_uid() -> u32 {
         // SAFETY: getuid never fails.
         unsafe { libc::getuid() }
     }
 
-    fn rig(uid: u32) -> Rig {
+    fn write_file_0644(path: &std::path::Path, content: &str) {
+        fs::write(path, content).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    fn start_test_broker(
+        dir: &std::path::Path,
+        bus_path: &std::path::Path,
+        with_policy: bool,
+    ) -> Broker {
+        let uid = my_uid();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let identity_dir = dir.join("identity.d");
+        let interface_dir = dir.join("interfaces");
+        let acl_dir = dir.join("acl.d");
+        for d in [&identity_dir, &interface_dir, &acl_dir] {
+            fs::create_dir_all(d).unwrap();
+            fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for (name, id) in [
+            ("com.albox.system.compositor.toml", COMPOSITOR_ID),
+            ("com.albox.system.dispatcher.toml", DISPATCHER_ID),
+            ("com.albox.system.other.toml", OTHER_ID),
+        ] {
+            write_file_0644(
+                &identity_dir.join(name),
+                &format!("id = \"{id}\"\nexe = \"/bin/true\"\nuid = {uid}\n"),
+            );
+        }
+        let mut cfg = BrokerConfig::new(bus_path, &identity_dir);
+        cfg.root_uid = uid;
+        cfg.trusted_owner = uid;
+        if with_policy {
+            write_file_0644(
+                &interface_dir.join("com.albox.system.compositor.interface.toml"),
+                include_str!("../../../files/albox-ipc/com.albox.system.compositor.interface.toml"),
+            );
+            write_file_0644(
+                &acl_dir.join("com.albox.system.compositor.acl.toml"),
+                include_str!("../../../files/albox-ipc/com.albox.system.compositor.acl.toml"),
+            );
+            cfg.interface_dir = Some(interface_dir);
+            cfg.acl_dir = Some(acl_dir);
+        }
+        Broker::start(cfg).unwrap()
+    }
+
+    struct Rig {
+        display: Display<AlboxState>,
+        state: AlboxState,
+        control: Control,
+        bus_path: PathBuf,
+        dir: tempfile::TempDir,
+        broker: Option<Broker>,
+    }
+
+    fn rig(with_policy: bool) -> Rig {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ctl").join("control.sock");
+        let bus_path = dir.path().join("ipc-broker.sock");
+        let broker = start_test_broker(dir.path(), &bus_path, with_policy);
         let display = Display::<AlboxState>::new().unwrap();
         let state = AlboxState::new(&display.handle(), SharedState::new());
-        let control = Control::bind(&ControlConfig {
-            socket: path.clone(),
-            uid,
+        let control = Control::start(&ControlConfig {
+            bus: bus_path.clone(),
+            broker_uid: Some(my_uid()),
         })
         .unwrap();
         Rig {
             display,
             state,
             control,
-            path,
-            _dir: dir,
+            bus_path,
+            dir,
+            broker: Some(broker),
         }
     }
 
@@ -382,80 +495,140 @@ mod tests {
         /// Run `f` on a client thread while pumping the compositor.
         fn run<T: Send + 'static>(&mut self, f: impl FnOnce(PathBuf) -> T + Send + 'static) -> T {
             let (tx, rx) = mpsc::channel();
-            let path = self.path.clone();
+            let path = self.bus_path.clone();
             let handle = thread::spawn(move || {
                 let out = f(path);
                 tx.send(()).unwrap();
                 out
             });
-            while rx.try_recv().is_err() {
-                self.pump();
-                thread::sleep(Duration::from_millis(2));
+            loop {
+                match rx.try_recv() {
+                    Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        self.pump();
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
             }
             handle.join().unwrap()
         }
-    }
 
-    fn connect(path: &Path) -> Client {
-        Client::connect(path, Duration::from_secs(3)).unwrap()
-    }
-
-    fn mint(c: &mut Client, label: &str, kind: &str) -> Result<OwnedFd, String> {
-        let got = c
-            .request("mint_client", json!({ "label": label, "kind": kind }))
-            .unwrap();
-        match got.fd {
-            Some(fd) => Ok(fd),
-            None => Err(got.message.payload["code"].as_str().unwrap().to_owned()),
+        fn restart_broker(&mut self, with_policy: bool) {
+            if let Some(b) = self.broker.take() {
+                b.shutdown();
+            }
+            let _ = fs::remove_file(&self.bus_path);
+            self.broker = Some(start_test_broker(
+                self.dir.path(),
+                &self.bus_path,
+                with_policy,
+            ));
         }
     }
 
-    fn epoch_of(c: &mut Client) -> u64 {
-        let ev = c.recv_event().unwrap();
-        assert_eq!(ev.message.op, "ready");
-        ev.message.payload["epoch"].as_u64().unwrap()
+    fn connect_as(path: &std::path::Path, id: &str) -> BusClient {
+        BusClient::connect(path, id, Duration::from_secs(3), my_uid()).unwrap()
     }
 
-    /// True once the compositor has closed its end of the minted connection.
-    fn closed(fd: OwnedFd) -> bool {
-        let mut stream = UnixStream::from(fd);
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut buf = [0u8; 1];
-        matches!(stream.read(&mut buf), Ok(0))
+    fn request_retry(c: &mut BusClient, op: &str, payload: Value) -> Result<Value, String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match c.request(COMPOSITOR_ID, op, payload.clone(), Duration::from_secs(2)) {
+                Ok(msg) => return Ok(msg.payload),
+                Err(IpcError::Remote { code, .. })
+                    if code == "target_unavailable" && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(IpcError::Remote { code, .. }) => return Err(code),
+                Err(e) => panic!("unexpected ipc error: {e}"),
+            }
+        }
+    }
+
+    fn mint(c: &mut BusClient, label: &str, kind: &str) -> Result<OwnedFd, String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match c.request_with_fd(
+                COMPOSITOR_ID,
+                "mint_client",
+                json!({ "label": label, "kind": kind }),
+                Duration::from_secs(2),
+            ) {
+                Ok(got) => {
+                    return match got.fd {
+                        Some(fd) => Ok(fd),
+                        None => Err(got.message.payload["code"].as_str().unwrap().to_owned()),
+                    };
+                }
+                Err(IpcError::Remote { code, .. })
+                    if code == "target_unavailable" && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(IpcError::Remote { code, .. }) => return Err(code),
+                Err(e) => panic!("unexpected ipc error: {e}"),
+            }
+        }
+    }
+
+    fn list_clients(c: &mut BusClient) -> Value {
+        request_retry(c, "list_clients", json!({})).expect("list_clients reply")
+    }
+
+    #[test]
+    fn no_control_sock_created_and_non_dispatcher_rejected() {
+        // Broker ACL rejects non-dispatcher when policy is on.
+        let mut rig_policy = rig(true);
+        let control_sock = rig_policy.dir.path().join("control.sock");
+        let denied_acl = rig_policy.run(|path| {
+            let mut other = connect_as(&path, OTHER_ID);
+            request_retry(&mut other, "list_clients", json!({})).unwrap_err()
+        });
+        assert_eq!(denied_acl, "permission_denied");
+        assert!(!control_sock.exists(), "control.sock must not be created");
+
+        // Compositor itself rejects non-dispatcher even when broker policy is off.
+        let mut rig_open = rig(false);
+        let (denied_list, denied_mint, denied_act) = rig_open.run(|path| {
+            let mut other = connect_as(&path, OTHER_ID);
+            let l = request_retry(&mut other, "list_clients", json!({})).unwrap_err();
+            let m = mint(&mut other, "app", "app").unwrap_err();
+            let a =
+                request_retry(&mut other, "activate_app", json!({ "label": "app" })).unwrap_err();
+            (l, m, a)
+        });
+        assert_eq!(denied_list, "permission_denied");
+        assert_eq!(denied_mint, "permission_denied");
+        assert_eq!(denied_act, "permission_denied");
     }
 
     #[test]
     fn control_activate_accepts_a_windowless_app_and_rejects_unknown_duplicate_and_launcher() {
-        let mut rig = rig(my_uid());
+        let mut rig = rig(true);
         let results = rig.run(|path| {
-            let mut c = connect(&path);
-            epoch_of(&mut c);
+            let mut c = connect_as(&path, DISPATCHER_ID);
             let _launcher = mint(&mut c, "launcher", "launcher").unwrap();
             let _app = mint(&mut c, "app", "app").unwrap();
             let duplicate = mint(&mut c, "app", "app").unwrap_err();
             let cross_kind = mint(&mut c, "launcher", "app").unwrap_err();
-            let request = |c: &mut Client, label| {
-                c.request("activate_app", json!({"label": label}))
-                    .unwrap()
-                    .message
-                    .payload
+            let request = |c: &mut BusClient, label| {
+                request_retry(c, "activate_app", json!({"label": label}))
             };
             (
                 duplicate,
                 cross_kind,
-                request(&mut c, "unknown"),
-                request(&mut c, "app"),
-                request(&mut c, "launcher"),
+                request(&mut c, "unknown").unwrap_err(),
+                request(&mut c, "app").unwrap(),
+                request(&mut c, "launcher").unwrap_err(),
             )
         });
         let (duplicate, cross_kind, unknown, windowless, launcher) = results;
         assert_eq!(duplicate, "duplicate_label");
         assert_eq!(cross_kind, "duplicate_label");
-        assert_eq!(unknown["code"], "app_unavailable");
+        assert_eq!(unknown, "app_unavailable");
         assert_eq!(windowless, json!({}));
-        assert_eq!(launcher["code"], "app_unavailable");
+        assert_eq!(launcher, "app_unavailable");
         assert!(rig
             .state
             .shared
@@ -465,85 +638,143 @@ mod tests {
     }
 
     #[test]
-    fn control_ready_epoch() {
-        let mut rig = rig(my_uid());
-        let epoch = rig.control.epoch();
-        let (first, second) = rig.run(|path| {
-            let mut a = connect(&path);
-            let first = epoch_of(&mut a);
-            drop(a);
-            let mut b = connect(&path);
-            (first, epoch_of(&mut b))
+    fn list_clients_and_epoch_survive_broker_restart() {
+        let mut r1 = rig(true);
+        let epoch = r1.control.epoch();
+        let (empty, with_clients) = r1.run(|path| {
+            let mut c = connect_as(&path, DISPATCHER_ID);
+            let empty = list_clients(&mut c);
+            let _l = mint(&mut c, "launcher", "launcher").unwrap();
+            let _a = mint(&mut c, "app-1", "app").unwrap();
+            let with_clients = list_clients(&mut c);
+            // Keep both fds alive on the compositor side by leaking? No, drop returns them,
+            // so verify before returning.
+            (empty, with_clients)
         });
-        assert_eq!(first, epoch);
-        assert_eq!(second, epoch, "same-process reconnect keeps the epoch");
-        let other = rig_epoch_differs();
-        assert_ne!(other, epoch, "a new compositor start gets a new epoch");
-        println!("CONTROL_READY_EPOCH PASS");
-    }
+        assert_eq!(empty, json!({ "epoch": epoch, "clients": [] }));
+        assert_eq!(
+            with_clients,
+            json!({
+                "epoch": epoch,
+                "clients": [
+                    { "label": "launcher", "kind": "launcher" },
+                    { "label": "app-1", "kind": "app" },
+                ]
+            })
+        );
 
-    fn rig_epoch_differs() -> u64 {
-        thread::sleep(Duration::from_millis(2));
-        rig(my_uid()).control.epoch()
+        let mut rig2 = rig(true);
+        assert_ne!(
+            rig2.control.epoch(),
+            epoch,
+            "a new compositor start gets a new epoch"
+        );
+        // Mint clients while keeping their fds open on a background thread across
+        // both dispatcher disconnect and broker restart.
+        let (hold_tx, hold_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let path2 = rig2.bus_path.clone();
+        let holder = thread::spawn(move || {
+            let mut c = connect_as(&path2, DISPATCHER_ID);
+            let _l = mint(&mut c, "launcher", "launcher").unwrap();
+            let _a = mint(&mut c, "app-1", "app").unwrap();
+            drop(c); // dispatcher disconnects; clients stay alive!
+            ready_tx.send(()).unwrap();
+            hold_rx.recv().unwrap();
+            drop((_l, _a));
+        });
+        while ready_rx.try_recv().is_err() {
+            rig2.pump();
+            thread::sleep(Duration::from_millis(2));
+        }
+        let epoch2 = rig2.control.epoch();
+        // Dispatcher disconnected: clients survive and duplicates/launcher_exists hold.
+        let (after_disp, dup_disp, launch_disp) = rig2.run(|path| {
+            let mut c = connect_as(&path, DISPATCHER_ID);
+            let list = list_clients(&mut c);
+            let dup = mint(&mut c, "app-1", "app").unwrap_err();
+            let l2 = mint(&mut c, "launcher-2", "launcher").unwrap_err();
+            (list, dup, l2)
+        });
+        assert_eq!(after_disp["epoch"], epoch2);
+        assert_eq!(after_disp["clients"].as_array().unwrap().len(), 2);
+        assert_eq!(dup_disp, "duplicate_label");
+        assert_eq!(launch_disp, "launcher_exists");
+        assert!(rig2.state.shell.trusted_identity().is_some());
+
+        // Restart broker on the same socket path: clients survive, epoch unchanged.
+        rig2.restart_broker(true);
+        let (after_broker, dup_broker, launch_broker) = rig2.run(|path| {
+            let mut c = connect_as(&path, DISPATCHER_ID);
+            let list = list_clients(&mut c);
+            let dup = mint(&mut c, "app-1", "app").unwrap_err();
+            let l2 = mint(&mut c, "launcher-2", "launcher").unwrap_err();
+            (list, dup, l2)
+        });
+        assert_eq!(after_broker["epoch"], epoch2);
+        assert_eq!(after_broker["clients"].as_array().unwrap().len(), 2);
+        assert_eq!(dup_broker, "duplicate_label");
+        assert_eq!(launch_broker, "launcher_exists");
+        assert!(rig2.state.shell.trusted_identity().is_some());
+
+        hold_tx.send(()).unwrap();
+        holder.join().unwrap();
     }
 
     #[test]
     fn managed_label_deny() {
-        // Foreign uid: the configured control uid is not ours, so we are refused.
-        let mut rig_foreign = rig(my_uid().wrapping_add(1));
-        let refused = rig_foreign.run(|path| {
-            let mut c = connect(&path);
-            c.recv_event().is_err()
-        });
-        assert!(refused, "foreign-uid peer must get no ready event");
-        assert!(!rig_foreign.control.connected());
-
-        let mut rig = rig(my_uid());
-        let (second, bad_label, bad_kind) = rig.run(|path| {
-            let mut c = connect(&path);
-            epoch_of(&mut c);
+        let mut rig = rig(true);
+        let (second, bad_label, bad_kind, unknown_op) = rig.run(|path| {
+            let mut c = connect_as(&path, DISPATCHER_ID);
             let _l = mint(&mut c, "launcher", "launcher").unwrap();
             let second = mint(&mut c, "launcher2", "launcher").unwrap_err();
             let bad_label = mint(&mut c, "bad label!", "app").unwrap_err();
             let bad_kind = mint(&mut c, "x", "root").unwrap_err();
-            (second, bad_label, bad_kind)
+            let unknown_op = request_retry(&mut c, "no_such_op", json!({})).unwrap_err();
+            (second, bad_label, bad_kind, unknown_op)
         });
         assert_eq!(second, "launcher_exists");
         assert_eq!(bad_label, "bad_request");
         assert_eq!(bad_kind, "bad_request");
-        println!("MANAGED_LABEL_DENY PASS");
+        assert_eq!(unknown_op, "unknown_op");
     }
 
     #[test]
     fn launcher_disconnect_frees_slot() {
-        let mut rig = rig(my_uid());
+        let mut rig = rig(true);
+        let (drop_tx, drop_rx) = mpsc::channel();
         let (retry_tx, retry_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
-        let path = rig.path.clone();
+        let (release_tx, release_rx) = mpsc::channel();
+        let path = rig.bus_path.clone();
         let handle = thread::spawn(move || {
-            let mut c = connect(&path);
-            epoch_of(&mut c);
+            let mut c = connect_as(&path, DISPATCHER_ID);
             let launcher = mint(&mut c, "launcher", "launcher").unwrap();
+            drop_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             drop(launcher);
-            retry_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-            let result = mint(&mut c, "launcher-again", "launcher").map(|_| ());
-            done_tx.send(result).unwrap();
+            retry_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let again = mint(&mut c, "launcher-again", "launcher").unwrap();
+            done_tx.send(Ok::<(), String>(())).unwrap();
+            // Keep launcher-again fd open until after the main thread asserts.
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(again);
         });
-        let mut saw_launcher = false;
-        for _ in 0..50 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rig.state.shell.trusted_identity().is_none() {
+            assert!(Instant::now() < deadline, "launcher mint was not processed");
             rig.pump();
-            if rig.state.shell.trusted_identity().is_some() {
-                saw_launcher = true;
-            } else if saw_launcher {
-                break;
-            }
             thread::sleep(Duration::from_millis(2));
         }
-        assert!(saw_launcher, "launcher mint was processed");
-        assert!(
-            rig.state.shell.trusted_identity().is_none(),
-            "launcher disconnect cleared trusted identity"
-        );
+        drop_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rig.state.shell.trusted_identity().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "launcher disconnect did not clear trusted identity"
+            );
+            rig.pump();
+            thread::sleep(Duration::from_millis(2));
+        }
         retry_tx.send(()).unwrap();
         let result = loop {
             match done_rx.try_recv() {
@@ -555,58 +786,23 @@ mod tests {
                 }
             }
         };
-        handle.join().unwrap();
         assert!(
             result.is_ok(),
             "launcher slot freed on disconnect: {result:?}"
         );
         assert!(rig.state.shell.trusted_identity().is_some());
-        println!("LAUNCHER_DISCONNECT_FREES_SLOT PASS");
-    }
-
-    #[test]
-    fn control_disconnect_resets() {
-        let mut rig = rig(my_uid());
-        let old = rig.run(|path| {
-            let mut c = connect(&path);
-            epoch_of(&mut c);
-            mint(&mut c, "launcher", "launcher").unwrap()
-            // control dropped here
-        });
-        // Let the compositor notice the disconnect.
-        for _ in 0..50 {
-            rig.pump();
-            if !rig.control.connected() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        assert!(!rig.control.connected());
-        assert!(
-            rig.state.shell.trusted_identity().is_none(),
-            "launcher slot freed"
-        );
-        let (again, app) = rig.run(|path| {
-            let mut c = connect(&path);
-            epoch_of(&mut c);
-            let l = mint(&mut c, "launcher", "launcher");
-            let a = mint(&mut c, "app-1", "app");
-            (l.is_ok(), a.is_ok())
-        });
-        assert!(again && app, "launcher accepted after reconnect");
-        assert!(closed(old), "old minted client connection is closed");
-        println!("CONTROL_DISCONNECT_RESETS PASS");
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
     }
 
     #[test]
     fn launcher_label_focus() {
-        let mut rig = rig(my_uid());
+        let mut rig = rig(true);
         let (minted_tx, minted_rx) = mpsc::channel::<&'static str>();
         let (release_tx, release_rx) = mpsc::channel::<()>();
-        let path = rig.path.clone();
+        let path = rig.bus_path.clone();
         let handle = thread::spawn(move || {
-            let mut c = connect(&path);
-            epoch_of(&mut c);
+            let mut c = connect_as(&path, DISPATCHER_ID);
             let _app = mint(&mut c, "app-1", "app").unwrap();
             minted_tx.send("app").unwrap();
             release_rx.recv().unwrap();
@@ -650,6 +846,69 @@ mod tests {
         );
         release_tx.send(()).unwrap();
         handle.join().unwrap();
-        println!("LAUNCHER_LABEL_FOCUS PASS");
+    }
+
+    #[test]
+    fn recovery_chord_works_with_hanging_broker() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus_path = dir.path().join("hanging-broker.sock");
+        let flag = dir.path().join("stop");
+        let listener = UnixListener::bind(&bus_path).unwrap();
+        let stop_accept = Arc::new(AtomicBool::new(false));
+        let sa = stop_accept.clone();
+        let accept_thread = thread::spawn(move || {
+            let mut conns = Vec::new();
+            listener.set_nonblocking(true).unwrap();
+            while !sa.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => conns.push(stream),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(conns);
+        });
+
+        let display = Display::<AlboxState>::new().unwrap();
+        let mut state = AlboxState::new(&display.handle(), SharedState::new());
+        state.recovery = Some(Recovery::new(
+            Chord::parse("ctrl+alt+shift+esc").unwrap(),
+            flag.clone(),
+        ));
+        let mut control = Control::start(&ControlConfig {
+            bus: bus_path,
+            broker_uid: Some(my_uid()),
+        })
+        .unwrap();
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1100) {
+            let t0 = Instant::now();
+            control.pump(&mut display.handle(), &mut state);
+            assert!(
+                t0.elapsed() < Duration::from_millis(100),
+                "pump blocked for {:?}",
+                t0.elapsed()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        for code in [29, 56, 42, 1] {
+            albox_compositor_core::dispatch_evdev_key(&mut state, code, KeyState::Pressed, 0);
+        }
+        assert!(state.stop_requested);
+        assert!(flag.exists());
+
+        let drop_start = Instant::now();
+        drop(control);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(2),
+            "Control::drop took {:?}",
+            drop_start.elapsed()
+        );
+        stop_accept.store(true, Ordering::SeqCst);
+        accept_thread.join().unwrap();
     }
 }

@@ -19,7 +19,6 @@ the GPU at 432 MHz.
 - [Only a few keys reach apps](#only-a-few-keys-reach-apps)
 - [The normal build and tests skip the board code](#the-normal-build-and-tests-skip-the-board-code)
 - [The kiosk tests fail together without `XDG_RUNTIME_DIR`](#the-kiosk-tests-fail-together-without-xdg_runtime_dir)
-- [`launcher_disconnect_frees_slot` fails at random](#launcher_disconnect_frees_slot-fails-at-random)
 - [The board smoke test cannot pass](#the-board-smoke-test-cannot-pass)
 
 ## How to add an entry
@@ -486,19 +485,22 @@ Copy this block to the end of the matching area:
   refused.
 - **Cause:** the place for the launcher became free only when the control
   connection closed.
-- **Solution:** free it when the launcher's connection closes (c9c1bc2).
+- **Solution:** free it when the launcher's connection closes (c9c1bc2). Control
+  now runs over the IPC broker bus and clients survive dispatcher/broker loss;
+  the launcher slot is freed only when the launcher's Wayland socket disconnects.
 - **Status:** solved.
-- **Proof:** test `launcher_disconnect_frees_slot`. It fails without the fix. For
-  the test itself, see "Tests" below.
+- **Proof:** test `launcher_disconnect_frees_slot`.
 
 ### A client stays connected after we end it
 
 - **Symptom:** the client's socket stays open after the control connection closes.
 - **Cause:** the Wayland library frees an ended client only when its socket has
   another event.
-- **Solution:** also shut down our end of the socket (a39ae00).
-- **Status:** solved.
-- **Proof:** test `control_disconnect_resets`. It fails without the shutdown.
+- **Solution:** historically the compositor shut down its end of the socket on
+  control disconnect (a39ae00). With bus-only control, control/broker disconnect
+  no longer kills minted clients; `control_disconnect_resets` was removed.
+- **Status:** solved (superseded by bus-only control).
+- **Proof:** test `list_clients_and_epoch_survive_broker_restart`.
 
 ### SIGTERM did not stop the compositor cleanly on the board
 
@@ -582,12 +584,14 @@ Copy this block to the end of the matching area:
 ### `launcher_disconnect_frees_slot` fails at random
 
 - **Symptom:** the test sometimes fails, mostly when it runs on one CPU.
-- **Cause:** the test expects to see the launcher connected. Connect and disconnect
-  can both be handled in one step, so it never sees it. The second client can also
+- **Cause:** the test expected to see the launcher connected, but connect and
+  disconnect could both be handled in one step, and the second client could
   close before the last check.
-- **Solution:** none yet. `taskset -c 0` makes it fail often enough to study.
-- **Status:** open.
-- **Proof:** 182 of 200 runs failed on one CPU, and 2 of 200 on a busy machine.
+- **Solution:** wait explicitly for `trusted_identity().is_some()` before dropping
+  the launcher fd, wait for `trusted_identity().is_none()` before re-minting
+  `"launcher-again"`, and keep the second fd open until after the final assert.
+- **Status:** solved.
+- **Proof:** 200/200 runs passed under `taskset -c 0`.
 
 ### The kiosk smoke test does not prove the Back key
 

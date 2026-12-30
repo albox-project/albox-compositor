@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const BIN: &str = env!("CARGO_BIN_EXE_albox-compositor");
 
@@ -22,13 +22,13 @@ fn public_socket_off() {
     let runtime = dir.join("run");
     fs::create_dir_all(&runtime).unwrap();
     fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
-    let control = dir.join("control.sock");
+    let bus = dir.join("ipc-broker.sock");
     let config = dir.join("compositor.toml");
     fs::write(
         &config,
         format!(
-            "[control]\nsocket = \"{}\"\nuid = {}\n",
-            control.display(),
+            "[control]\nbus = \"{}\"\nbroker_uid = {}\n",
+            bus.display(),
             unsafe { getuid() }
         ),
     )
@@ -57,21 +57,19 @@ fn public_socket_off() {
             break;
         }
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !control.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let control_sock = dir.join("control.sock");
+    std::thread::sleep(Duration::from_millis(100));
     let sockets: Vec<_> = fs::read_dir(&runtime)
         .unwrap()
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_ok_and(|t| t.is_socket()))
         .collect();
-    let control_is_socket = fs::symlink_metadata(&control).is_ok_and(|m| m.file_type().is_socket());
+    let control_exists = control_sock.exists();
     unsafe { kill(child.id() as i32, 15) };
     let status = child.wait().unwrap();
     let _ = fs::remove_dir_all(&dir);
     assert!(marker.is_some_and(|m| m.contains("public_socket=off")));
-    assert!(control_is_socket, "control socket missing");
+    assert!(!control_exists, "control.sock must not exist");
     assert!(sockets.is_empty(), "wayland socket exists: {sockets:?}");
     assert_eq!(status.code(), Some(0));
     println!("PUBLIC_SOCKET_OFF PASS");

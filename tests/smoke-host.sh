@@ -45,8 +45,8 @@ fi
 
 cat >"$runtime/compositor.toml" <<EOF
 [control]
-socket = "$runtime/control.sock"
-uid = $(id -u)
+bus = "$runtime/ipc-broker.sock"
+broker_uid = $(id -u)
 EOF
 
 cargo build -q --locked -p albox-compositor --features host
@@ -65,21 +65,26 @@ $parent_env \
 compositor_pid=$!
 
 i=0
-while [ ! -S "$runtime/control.sock" ]; do
+while ! grep -q "MANAGED_MODE public_socket=off" "$compositor_log" 2>/dev/null; do
     if ! kill -0 "$compositor_pid" 2>/dev/null; then
         cat "$compositor_log" >&2
         exit 1
     fi
     i=$((i + 1))
     if [ "$i" -ge 100 ]; then
-        echo "timed out waiting for control socket" >&2
+        echo "timed out waiting for compositor MANAGED_MODE" >&2
         cat "$compositor_log" >&2
         exit 1
     fi
     sleep 0.1
 done
 
-"$mint_run_bin" --socket "$runtime/control.sock" --label smoke --kind app -- "$client_bin" >"$client_log" 2>&1 &
+if [ -e "$runtime/control.sock" ]; then
+    echo "unexpected control.sock in $runtime" >&2
+    exit 1
+fi
+
+"$mint_run_bin" --in-process-broker --bus "$runtime/ipc-broker.sock" --label smoke --kind app -- "$client_bin" >"$client_log" 2>&1 &
 client_pid=$!
 
 i=0

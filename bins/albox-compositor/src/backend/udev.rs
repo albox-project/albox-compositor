@@ -69,13 +69,29 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
     let drm_fd = sessions.open_card(&card)?;
 
     let display: Display<AlboxState> = Display::new().map_err(|e| format!("display: {e}"))?;
-    // Managed mode has no public socket: every client is minted over the control socket.
-    let control = Control::bind(&config.control).map_err(|e| format!("control socket: {e}"))?;
+    // Managed mode has no public socket: every client is minted over the IPC broker bus.
+    let mut control = Control::start(&config.control).map_err(|e| format!("control bus: {e}"))?;
+    let control_rx = control
+        .take_channel()
+        .ok_or_else(|| "control channel missing".to_string())?;
     println!("MANAGED_MODE public_socket=off epoch={}", control.epoch());
 
     let mut event_loop: EventLoop<'static, BoardState> =
         EventLoop::try_new().map_err(|e| format!("event loop: {e}"))?;
     let handle = event_loop.handle();
+    handle
+        .insert_source(control_rx, |event, _, state: &mut BoardState| {
+            if let smithay::reexports::calloop::channel::Event::Msg(req) = event {
+                state.control.handle_request_msg(
+                    req,
+                    &mut state.display.handle(),
+                    &mut state.albox,
+                );
+                let _ = state.service_clients();
+                state.try_render();
+            }
+        })
+        .map_err(|e| format!("control channel source: {e}"))?;
     let mut state = BoardState {
         albox: AlboxState::new(&display.handle(), shared),
         display,

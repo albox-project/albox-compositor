@@ -1,13 +1,18 @@
-# Managed-mode control socket
+# Managed-mode control over the IPC broker bus
 
 Implemented in `bins/albox-compositor/src/control.rs` and wired into both the host and DRM backends.
 
-- Socket: `/run/albox-compositor/control.sock` (directory 0750 when created here, socket 0600).
-  The path and the allowed uid are `ControlConfig` fields, so tests use a temp dir.
-- Only a peer whose `SO_PEERCRED` uid equals the configured control uid is accepted.
-  Any other peer is closed with no event. One control connection at a time.
-- On accept the compositor sends event `ready{epoch}`. The epoch is chosen once per
-  compositor start; a reconnect in the same process sees the same value.
+- No `control.sock` is created. The compositor connects to the IPC broker bus
+  (`[control] bus`, default `/run/albox/ipc-broker.sock`) as
+  `com.albox.system.compositor`, verifying the broker listener uid against
+  `[control] broker_uid` (optional; defaults to reading
+  `/etc/albox-ipc-broker/broker-uid` owned by uid `0`).
+- Only `com.albox.system.dispatcher` may call control operations (enforced by
+  both the broker ACL and the compositor's `from == Some(DISPATCHER_ID)` check).
+  Any other caller receives `permission_denied`.
+- Request `list_clients{}` returns `{ epoch, clients: [{ label, kind }] }` after
+  pruning disconnected clients. The `epoch` is chosen once per compositor start;
+  broker restarts within the same process see the same value.
 - Request `mint_client{label, kind}`: `label` is 1-64 bytes of `[A-Za-z0-9._-]`,
   `kind` is `launcher` or `app`. The reply carries exactly one fd: one end of a
   socketpair whose other end is a labelled Wayland client. Only `launcher` gets kiosk
@@ -31,18 +36,17 @@ Implemented in `bins/albox-compositor/src/control.rs` and wired into both the ho
   `CONTROL_APP_FOCUS label=<id>` denotes a real seat transition;
   `CONTROL_APP_PRESENTED label=<id>` denotes the first successful submitted
   frame containing that activation, not a mint or a frame callback.
-- When the control connection closes, every minted client is disconnected, the
-  launcher slot is freed, and the compositor waits for control again.
+- Broker disconnect/restart and dispatcher disconnect close **zero** Wayland
+  clients and never free the launcher slot. Clients are pruned only when their
+  own Wayland socket disconnects.
 - When no client is mapped, only the backend clear colour is shown: solid black on DRM
   (`CLEAR_ONLY`) and dark purple on winit.
 - In kiosk mode only the selected mapped app is drawn above the mapped trusted
   launcher; Home from an app hides it, restores launcher-only display and then sends
   Home to the launcher.
 
-Host tests print `CONTROL_READY_EPOCH PASS`, `MANAGED_LABEL_DENY PASS` and
-`CONTROL_DISCONNECT_RESETS PASS` and
-`LAUNCHER_LABEL_FOCUS PASS` (`cargo test --workspace --locked -- --nocapture`).
-The foreign-uid case configures a control uid that differs from the test's own uid.
+Host unit tests run against an in-process `albox_ipc::broker::Broker`
+(`cargo test --workspace --locked`).
 
 ## Recovery chord
 

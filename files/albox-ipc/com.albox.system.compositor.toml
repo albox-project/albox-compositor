@@ -1,0 +1,3 @@
+id = "com.albox.system.compositor"
+exe = "/usr/bin/albox-compositor"
+uid = 1503

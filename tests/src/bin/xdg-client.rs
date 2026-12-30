@@ -134,7 +134,7 @@ fn main() {
 
     let qh = queue.handle();
     let _registry = conn.display().get_registry(&qh, ());
-    for _ in 0..100 {
+    for _ in 0..1000 {
         step(&conn, &mut queue, &mut app);
         if app.compositor.is_some() && app.shm.is_some() && app.wm_base.is_some() {
             break;
@@ -152,7 +152,7 @@ fn main() {
     xdg_surface.set_window_geometry(0, 0, 128, 128);
     toplevel.set_title("albox host smoke".into());
 
-    for _ in 0..100 {
+    for _ in 0..1000 {
         step(&conn, &mut queue, &mut app);
         if configured.load(Ordering::SeqCst) {
             break;
@@ -186,7 +186,7 @@ fn main() {
     surface.commit();
     let _ = file.as_raw_fd();
 
-    for _ in 0..200 {
+    for _ in 0..1000 {
         step(&conn, &mut queue, &mut app);
         if framed.load(Ordering::SeqCst) {
             break;
