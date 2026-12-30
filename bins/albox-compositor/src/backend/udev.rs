@@ -69,7 +69,7 @@ pub fn run(shared: SharedState, config: Config) -> Result<(), String> {
     let drm_fd = sessions.open_card(&card)?;
 
     let display: Display<AlboxState> = Display::new().map_err(|e| format!("display: {e}"))?;
-    // Managed mode has no public socket: every client is minted over the IPC broker bus.
+    // Managed mode has no public socket: every client is created over the IPC broker bus.
     let mut control = Control::start(&config.control).map_err(|e| format!("control bus: {e}"))?;
     let control_rx = control
         .take_channel()

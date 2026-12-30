@@ -287,7 +287,7 @@ impl Harness {
         self.trust_pending = trusted;
     }
 
-    /// Label the next accepted client, as the control socket does for minted apps.
+    /// Label the next accepted client, as the control socket does for created apps.
     fn label_next(&mut self, label: &str) {
         self.label_pending = Some(label.to_owned());
     }

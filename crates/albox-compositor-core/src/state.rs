@@ -391,7 +391,7 @@ impl AlboxState {
         }
     }
 
-    /// Record the label of a client minted over the control socket.
+    /// Record the label of a client created over the control socket.
     pub fn label_client(&mut self, id: ClientId, label: String) {
         self.client_labels.insert(id, label);
     }
@@ -977,7 +977,7 @@ pub(crate) mod flip_tests {
         assert_eq!(
             tracker.submitted(1),
             None,
-            "mint and activation never queue a flip"
+            "client creation and activation never queue a flip"
         );
         tracker.queued(1, None);
         assert_eq!(tracker.submitted(1), None, "launcher-only frame");

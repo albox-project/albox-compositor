@@ -1,4 +1,4 @@
-//! Development helper: mint one Wayland client fd over the IPC broker bus,
+//! Development helper: create one Wayland client fd over the IPC broker bus,
 //! run a program with `WAYLAND_SOCKET=3`, and wait for it to exit.
 
 use std::env;
@@ -19,7 +19,7 @@ const COMPOSITOR_ID: &str = "com.albox.system.compositor";
 
 fn usage() -> ! {
     eprintln!(
-        "usage: mint-run [--bus <path>] [--broker-uid <uid>] [--in-process-broker] --label <label> --kind <kind> -- <program> [args...]"
+        "usage: create-client-run [--bus <path>] [--broker-uid <uid>] [--in-process-broker] --label <label> --kind <kind> -- <program> [args...]"
     );
     std::process::exit(2);
 }
@@ -137,7 +137,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let got = loop {
         match client.request_with_fd(
             COMPOSITOR_ID,
-            "mint_client",
+            "create_client",
             serde_json::json!({ "label": args.label, "kind": args.kind }),
             Duration::from_secs(2),
         ) {
@@ -148,13 +148,13 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(IpcError::Remote { code, message }) => {
-                eprintln!("mint_client refused: {code}: {message}");
+                eprintln!("create_client refused: {code}: {message}");
                 return Ok(1);
             }
             Err(e) => return Err(e.into()),
         }
     };
-    let fd = got.fd.ok_or("mint_client reply carried no fd")?;
+    let fd = got.fd.ok_or("create_client reply carried no fd")?;
     let raw = fd.as_raw_fd();
 
     let mut cmd = Command::new(&args.program);
@@ -193,7 +193,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code as u8),
         Err(error) => {
-            eprintln!("mint-run: {error}");
+            eprintln!("create-client-run: {error}");
             ExitCode::from(1)
         }
     }

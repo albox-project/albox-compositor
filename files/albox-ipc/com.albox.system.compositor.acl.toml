@@ -3,5 +3,5 @@ service = "com.albox.system.compositor"
 
 [requests]
 list_clients = ["com.albox.system.dispatcher"]
-mint_client = ["com.albox.system.dispatcher"]
+create_client = ["com.albox.system.dispatcher"]
 activate_app = ["com.albox.system.dispatcher"]

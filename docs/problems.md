@@ -481,7 +481,7 @@ Copy this block to the end of the matching area:
 
 ### The launcher cannot start again: `launcher_exists`
 
-- **Symptom:** after the launcher exits, the next `mint_client` request for it is
+- **Symptom:** after the launcher exits, the next `create_client` request for it is
   refused.
 - **Cause:** the place for the launcher became free only when the control
   connection closed.
@@ -498,7 +498,7 @@ Copy this block to the end of the matching area:
   another event.
 - **Solution:** historically the compositor shut down its end of the socket on
   control disconnect (a39ae00). With bus-only control, control/broker disconnect
-  no longer kills minted clients; `control_disconnect_resets` was removed.
+  no longer kills created clients; `control_disconnect_resets` was removed.
 - **Status:** solved (superseded by bus-only control).
 - **Proof:** test `list_clients_and_epoch_survive_broker_restart`.
 
@@ -588,7 +588,7 @@ Copy this block to the end of the matching area:
   disconnect could both be handled in one step, and the second client could
   close before the last check.
 - **Solution:** wait explicitly for `trusted_identity().is_some()` before dropping
-  the launcher fd, wait for `trusted_identity().is_none()` before re-minting
+  the launcher fd, wait for `trusted_identity().is_none()` before recreating
   `"launcher-again"`, and keep the second fd open until after the final assert.
 - **Status:** solved.
 - **Proof:** 200/200 runs passed under `taskset -c 0`.
@@ -618,7 +618,7 @@ Copy this block to the end of the matching area:
 - **Cause:** Likely: the graphics driver waits for the outer display, here
   Xwayland. The process was blocked in the driver's X11 code.
 - **Solution:** `tests/smoke-host.sh` was deleted when PoC mode and the public
-  socket were removed, and later restored to launch `xdg-client` via `mint-run`
+  socket were removed, and later restored to launch `xdg-client` via `create-client-run`
   over the control socket.
 - **Status:** solved.
 
@@ -635,5 +635,5 @@ Copy this block to the end of the matching area:
   flip patterns. Then also wait for a higher flip id after the second picture:
   since d789314 there is no extra flip that raises it. `ALBOX_BOARD_CLIENT` was
   also removed with PoC mode, so repairing it requires a control-socket peer to
-  mint a `launcher` fd.
+  create a `launcher` fd.
 - **Status:** open.

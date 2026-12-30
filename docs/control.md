@@ -13,13 +13,13 @@ Implemented in `bins/albox-compositor/src/control.rs` and wired into both the ho
 - Request `list_clients{}` returns `{ epoch, clients: [{ label, kind }] }` after
   pruning disconnected clients. The `epoch` is chosen once per compositor start;
   broker restarts within the same process see the same value.
-- Request `mint_client{label, kind}`: `label` is 1-64 bytes of `[A-Za-z0-9._-]`,
+- Request `create_client{label, kind}`: `label` is 1-64 bytes of `[A-Za-z0-9._-]`,
   `kind` is `launcher` or `app`. The reply carries exactly one fd: one end of a
   socketpair whose other end is a labelled Wayland client. Only `launcher` gets kiosk
   focus, and only one launcher may exist; a second gets error `launcher_exists`.
   Duplicate live labels (including across kinds) get `duplicate_label`. Bad input gets
   `bad_request`, an unknown op `unknown_op`.
-- Request `activate_app{label}` accepts only the exact label of one live minted app
+- Request `activate_app{label}` accepts only the exact label of one live created app
   with one configured, buffer-mapped xdg toplevel. An unavailable,
   launcher or ambiguous label gets `app_unavailable` without changing focus.
   For a live app without a mapped window the reply is also ok. It then means
@@ -35,7 +35,7 @@ Implemented in `bins/albox-compositor/src/control.rs` and wired into both the ho
   goes only to a focused launcher. D-pad, Enter and Back go to the focused foreground window.
   `CONTROL_APP_FOCUS label=<id>` denotes a real seat transition;
   `CONTROL_APP_PRESENTED label=<id>` denotes the first successful submitted
-  frame containing that activation, not a mint or a frame callback.
+  frame containing that activation, not client creation or a frame callback.
 - Broker disconnect/restart and dispatcher disconnect close **zero** Wayland
   clients and never free the launcher slot. Clients are pruned only when their
   own Wayland socket disconnects.

@@ -44,8 +44,8 @@ does not build Yocto and does not modify that tree.
 ## Runtime directory and socket
 
 The compositor no longer opens a public Wayland socket (`albox-compositor-0`).
-In managed mode, every Wayland client is minted over the `[control]` socket
-(`mint_client{label, kind}`) and receives the socketpair end as `WAYLAND_SOCKET=3`.
+In managed mode, every Wayland client is created over the `[control]` socket
+(`create_client{label, kind}`) and receives the socketpair end as `WAYLAND_SOCKET=3`.
 `RuntimeDir::prepare()` remains in `albox-compositor-core` for the in-process protocol tests.
 
 ## Protocol scope
@@ -74,8 +74,8 @@ compositor side, and verifies cleanup. It does not require a desktop session.
 
 Host real-window smoke scripts `tests/smoke-host-kiosk.sh` and `tests/smoke-host-slint.sh`
 were removed with the public socket and PoC launcher mode. `tests/smoke-host.sh` is
-restored using the dev helper `tests/src/bin/mint-run.rs`, which calls
-`mint_client{label, kind}` over `[control]` and passes the returned fd as `WAYLAND_SOCKET=3`.
+restored using the dev helper `tests/src/bin/create-client-run.rs`, which calls
+`create_client{label, kind}` over `[control]` and passes the returned fd as `WAYLAND_SOCKET=3`.
 
 ## Board DRM backend (T723)
 

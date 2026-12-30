@@ -1,10 +1,10 @@
 schema = 1
 service = "com.albox.system.compositor"
-version = 1
+version = 2
 summary = "Compositor managed-mode control operations"
 
 [requests.list_clients]
-summary = "Return the compositor epoch and currently minted Wayland clients"
+summary = "Return the compositor epoch and currently created Wayland clients"
 strict_request = true
 errors = ["permission_denied"]
 
@@ -14,20 +14,20 @@ errors = ["permission_denied"]
 epoch = { type = "uint" }
 clients = { type = "array", items = { type = "object", fields = { label = { type = "string" }, kind = { type = "string" } } } }
 
-[requests.mint_client]
+[requests.create_client]
 summary = "Create a labelled Wayland client socketpair and return the client fd"
 strict_request = true
 reply_fd = true
 errors = ["permission_denied", "bad_request", "launcher_exists", "duplicate_label", "internal"]
 
-[requests.mint_client.payload]
+[requests.create_client.payload]
 label = { type = "string" }
 kind = { type = "string" }
 
-[requests.mint_client.reply]
+[requests.create_client.reply]
 
 [requests.activate_app]
-summary = "Bring a minted app to the front now or when its first window maps"
+summary = "Bring a created app to the front now or when its first window maps"
 strict_request = true
 errors = ["permission_denied", "bad_request", "app_unavailable"]
 

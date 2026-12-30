@@ -50,11 +50,11 @@ broker_uid = $(id -u)
 EOF
 
 cargo build -q --locked -p albox-compositor --features host
-cargo build -q --locked -p albox-smoke-tests --bin mint-run
+cargo build -q --locked -p albox-smoke-tests --bin create-client-run
 cargo build -q --locked -p albox-smoke-tests --bin xdg-client
 
 compositor_bin="$CARGO_TARGET_DIR/debug/albox-compositor"
-mint_run_bin="$CARGO_TARGET_DIR/debug/mint-run"
+create_client_run_bin="$CARGO_TARGET_DIR/debug/create-client-run"
 client_bin="$CARGO_TARGET_DIR/debug/xdg-client"
 
 $parent_env \
@@ -84,7 +84,7 @@ if [ -e "$runtime/control.sock" ]; then
     exit 1
 fi
 
-"$mint_run_bin" --in-process-broker --bus "$runtime/ipc-broker.sock" --label smoke --kind app -- "$client_bin" >"$client_log" 2>&1 &
+"$create_client_run_bin" --in-process-broker --bus "$runtime/ipc-broker.sock" --label smoke --kind app -- "$client_bin" >"$client_log" 2>&1 &
 client_pid=$!
 
 i=0
@@ -104,7 +104,7 @@ while ! grep -q "CLIENT_XDG_FRAME_OK" "$client_log" 2>/dev/null; do
     sleep 0.1
 done
 
-grep -q "CONTROL_MINT_CLIENT label=smoke kind=app" "$compositor_log"
+grep -q "CONTROL_CREATE_CLIENT label=smoke kind=app" "$compositor_log"
 python3 - "$compositor_log" <<'PY'
 import re, sys
 text = open(sys.argv[1]).read()

@@ -65,7 +65,7 @@ enum BusReply {
 
 pub struct Control {
     epoch: u64,
-    minted: Vec<(ClientId, String, Kind)>,
+    created: Vec<(ClientId, String, Kind)>,
     launcher: Option<ClientId>,
     rx: Option<calloop::channel::Channel<BusRequest>>,
     stop: Arc<AtomicBool>,
@@ -93,7 +93,7 @@ impl Control {
             .spawn(move || bus_loop(bus_path, broker_uid, tx, worker_stop))?;
         Ok(Self {
             epoch,
-            minted: Vec::new(),
+            created: Vec::new(),
             launcher: None,
             rx: Some(rx),
             stop,
@@ -131,15 +131,15 @@ impl Control {
         }
     }
 
-    /// Forget minted clients after Wayland has processed their disconnects.
+    /// Forget created clients after Wayland has processed their disconnects.
     fn prune_disconnected(&mut self, state: &mut AlboxState) {
         state.drain_disconnects();
-        for (id, _, _) in &self.minted {
+        for (id, _, _) in &self.created {
             if state.client_label(id).is_none() {
                 println!("CONTROL_CLIENT_DISCONNECTED id={id:?}");
             }
         }
-        self.minted
+        self.created
             .retain(|(id, _, _)| state.client_label(id).is_some());
         if self
             .launcher
@@ -166,7 +166,7 @@ impl Control {
         match msg.op.as_str() {
             "list_clients" => {
                 let clients: Vec<Value> = self
-                    .minted
+                    .created
                     .iter()
                     .map(|(_, label, kind)| {
                         json!({
@@ -180,18 +180,18 @@ impl Control {
                     "clients": clients,
                 }))
             }
-            "mint_client" => match parse_mint(&msg.payload) {
+            "create_client" => match parse_create_client(&msg.payload) {
                 Err(why) => BusReply::Error {
                     code: "bad_request",
                     message: why.into(),
                 },
                 Ok((_, Kind::Launcher)) if self.launcher.is_some() => BusReply::Error {
                     code: "launcher_exists",
-                    message: "a launcher is already minted".into(),
+                    message: "a launcher already exists".into(),
                 },
                 Ok((label, _)) if state.label_in_use(&label) => BusReply::Error {
                     code: "duplicate_label",
-                    message: "label is already minted".into(),
+                    message: "label is already in use".into(),
                 },
                 Ok((label, kind)) => {
                     let (ours, theirs) = match UnixStream::pair() {
@@ -213,13 +213,13 @@ impl Control {
                         }
                     };
                     let id = client.id();
-                    println!("CONTROL_MINT_CLIENT label={label} kind={}", kind.as_str());
+                    println!("CONTROL_CREATE_CLIENT label={label} kind={}", kind.as_str());
                     state.label_client(id.clone(), label.clone());
                     if kind == Kind::Launcher {
                         state.trust_launcher(id.clone());
                         self.launcher = Some(id.clone());
                     }
-                    self.minted.push((id, label, kind));
+                    self.created.push((id, label, kind));
                     BusReply::Fd {
                         payload: json!({}),
                         fd: OwnedFd::from(theirs),
@@ -227,7 +227,9 @@ impl Control {
                 }
             },
             "activate_app" => match msg.payload.get("label").and_then(Value::as_str) {
-                Some(label) if parse_mint(&json!({"label": label, "kind": "app"})).is_ok() => {
+                Some(label)
+                    if parse_create_client(&json!({"label": label, "kind": "app"})).is_ok() =>
+                {
                     match state.activate_app(label) {
                         Ok(()) => BusReply::Ok(json!({})),
                         Err(reason) => BusReply::Error {
@@ -366,7 +368,7 @@ fn bus_loop(
     bus.disconnect();
 }
 
-fn parse_mint(payload: &Value) -> Result<(String, Kind), &'static str> {
+fn parse_create_client(payload: &Value) -> Result<(String, Kind), &'static str> {
     let label = payload
         .get("label")
         .and_then(Value::as_str)
@@ -546,12 +548,12 @@ mod tests {
         }
     }
 
-    fn mint(c: &mut BusClient, label: &str, kind: &str) -> Result<OwnedFd, String> {
+    fn create_client(c: &mut BusClient, label: &str, kind: &str) -> Result<OwnedFd, String> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match c.request_with_fd(
                 COMPOSITOR_ID,
-                "mint_client",
+                "create_client",
                 json!({ "label": label, "kind": kind }),
                 Duration::from_secs(2),
             ) {
@@ -590,16 +592,16 @@ mod tests {
 
         // Compositor itself rejects non-dispatcher even when broker policy is off.
         let mut rig_open = rig(false);
-        let (denied_list, denied_mint, denied_act) = rig_open.run(|path| {
+        let (denied_list, denied_create, denied_act) = rig_open.run(|path| {
             let mut other = connect_as(&path, OTHER_ID);
             let l = request_retry(&mut other, "list_clients", json!({})).unwrap_err();
-            let m = mint(&mut other, "app", "app").unwrap_err();
+            let m = create_client(&mut other, "app", "app").unwrap_err();
             let a =
                 request_retry(&mut other, "activate_app", json!({ "label": "app" })).unwrap_err();
             (l, m, a)
         });
         assert_eq!(denied_list, "permission_denied");
-        assert_eq!(denied_mint, "permission_denied");
+        assert_eq!(denied_create, "permission_denied");
         assert_eq!(denied_act, "permission_denied");
     }
 
@@ -608,10 +610,10 @@ mod tests {
         let mut rig = rig(true);
         let results = rig.run(|path| {
             let mut c = connect_as(&path, DISPATCHER_ID);
-            let _launcher = mint(&mut c, "launcher", "launcher").unwrap();
-            let _app = mint(&mut c, "app", "app").unwrap();
-            let duplicate = mint(&mut c, "app", "app").unwrap_err();
-            let cross_kind = mint(&mut c, "launcher", "app").unwrap_err();
+            let _launcher = create_client(&mut c, "launcher", "launcher").unwrap();
+            let _app = create_client(&mut c, "app", "app").unwrap();
+            let duplicate = create_client(&mut c, "app", "app").unwrap_err();
+            let cross_kind = create_client(&mut c, "launcher", "app").unwrap_err();
             let request = |c: &mut BusClient, label| {
                 request_retry(c, "activate_app", json!({"label": label}))
             };
@@ -644,8 +646,8 @@ mod tests {
         let (empty, with_clients) = r1.run(|path| {
             let mut c = connect_as(&path, DISPATCHER_ID);
             let empty = list_clients(&mut c);
-            let _l = mint(&mut c, "launcher", "launcher").unwrap();
-            let _a = mint(&mut c, "app-1", "app").unwrap();
+            let _l = create_client(&mut c, "launcher", "launcher").unwrap();
+            let _a = create_client(&mut c, "app-1", "app").unwrap();
             let with_clients = list_clients(&mut c);
             // Keep both fds alive on the compositor side by leaking? No, drop returns them,
             // so verify before returning.
@@ -669,15 +671,15 @@ mod tests {
             epoch,
             "a new compositor start gets a new epoch"
         );
-        // Mint clients while keeping their fds open on a background thread across
+        // Create clients while keeping their fds open on a background thread across
         // both dispatcher disconnect and broker restart.
         let (hold_tx, hold_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let path2 = rig2.bus_path.clone();
         let holder = thread::spawn(move || {
             let mut c = connect_as(&path2, DISPATCHER_ID);
-            let _l = mint(&mut c, "launcher", "launcher").unwrap();
-            let _a = mint(&mut c, "app-1", "app").unwrap();
+            let _l = create_client(&mut c, "launcher", "launcher").unwrap();
+            let _a = create_client(&mut c, "app-1", "app").unwrap();
             drop(c); // dispatcher disconnects; clients stay alive!
             ready_tx.send(()).unwrap();
             hold_rx.recv().unwrap();
@@ -692,8 +694,8 @@ mod tests {
         let (after_disp, dup_disp, launch_disp) = rig2.run(|path| {
             let mut c = connect_as(&path, DISPATCHER_ID);
             let list = list_clients(&mut c);
-            let dup = mint(&mut c, "app-1", "app").unwrap_err();
-            let l2 = mint(&mut c, "launcher-2", "launcher").unwrap_err();
+            let dup = create_client(&mut c, "app-1", "app").unwrap_err();
+            let l2 = create_client(&mut c, "launcher-2", "launcher").unwrap_err();
             (list, dup, l2)
         });
         assert_eq!(after_disp["epoch"], epoch2);
@@ -707,8 +709,8 @@ mod tests {
         let (after_broker, dup_broker, launch_broker) = rig2.run(|path| {
             let mut c = connect_as(&path, DISPATCHER_ID);
             let list = list_clients(&mut c);
-            let dup = mint(&mut c, "app-1", "app").unwrap_err();
-            let l2 = mint(&mut c, "launcher-2", "launcher").unwrap_err();
+            let dup = create_client(&mut c, "app-1", "app").unwrap_err();
+            let l2 = create_client(&mut c, "launcher-2", "launcher").unwrap_err();
             (list, dup, l2)
         });
         assert_eq!(after_broker["epoch"], epoch2);
@@ -726,10 +728,10 @@ mod tests {
         let mut rig = rig(true);
         let (second, bad_label, bad_kind, unknown_op) = rig.run(|path| {
             let mut c = connect_as(&path, DISPATCHER_ID);
-            let _l = mint(&mut c, "launcher", "launcher").unwrap();
-            let second = mint(&mut c, "launcher2", "launcher").unwrap_err();
-            let bad_label = mint(&mut c, "bad label!", "app").unwrap_err();
-            let bad_kind = mint(&mut c, "x", "root").unwrap_err();
+            let _l = create_client(&mut c, "launcher", "launcher").unwrap();
+            let second = create_client(&mut c, "launcher2", "launcher").unwrap_err();
+            let bad_label = create_client(&mut c, "bad label!", "app").unwrap_err();
+            let bad_kind = create_client(&mut c, "x", "root").unwrap_err();
             let unknown_op = request_retry(&mut c, "no_such_op", json!({})).unwrap_err();
             (second, bad_label, bad_kind, unknown_op)
         });
@@ -749,11 +751,11 @@ mod tests {
         let path = rig.bus_path.clone();
         let handle = thread::spawn(move || {
             let mut c = connect_as(&path, DISPATCHER_ID);
-            let launcher = mint(&mut c, "launcher", "launcher").unwrap();
+            let launcher = create_client(&mut c, "launcher", "launcher").unwrap();
             drop_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             drop(launcher);
             retry_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            let again = mint(&mut c, "launcher-again", "launcher").unwrap();
+            let again = create_client(&mut c, "launcher-again", "launcher").unwrap();
             done_tx.send(Ok::<(), String>(())).unwrap();
             // Keep launcher-again fd open until after the main thread asserts.
             release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -761,7 +763,10 @@ mod tests {
         });
         let deadline = Instant::now() + Duration::from_secs(5);
         while rig.state.shell.trusted_identity().is_none() {
-            assert!(Instant::now() < deadline, "launcher mint was not processed");
+            assert!(
+                Instant::now() < deadline,
+                "launcher create_client was not processed"
+            );
             rig.pump();
             thread::sleep(Duration::from_millis(2));
         }
@@ -779,7 +784,9 @@ mod tests {
         let result = loop {
             match done_rx.try_recv() {
                 Ok(result) => break result,
-                Err(mpsc::TryRecvError::Disconnected) => panic!("mint worker disconnected"),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("create_client worker disconnected")
+                }
                 Err(mpsc::TryRecvError::Empty) => {
                     rig.pump();
                     thread::sleep(Duration::from_millis(2));
@@ -798,25 +805,25 @@ mod tests {
     #[test]
     fn launcher_label_focus() {
         let mut rig = rig(true);
-        let (minted_tx, minted_rx) = mpsc::channel::<&'static str>();
+        let (created_tx, created_rx) = mpsc::channel::<&'static str>();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let path = rig.bus_path.clone();
         let handle = thread::spawn(move || {
             let mut c = connect_as(&path, DISPATCHER_ID);
-            let _app = mint(&mut c, "app-1", "app").unwrap();
-            minted_tx.send("app").unwrap();
+            let _app = create_client(&mut c, "app-1", "app").unwrap();
+            created_tx.send("app").unwrap();
             release_rx.recv().unwrap();
-            let _launcher = mint(&mut c, "launcher", "launcher").unwrap();
-            minted_tx.send("launcher").unwrap();
+            let _launcher = create_client(&mut c, "launcher", "launcher").unwrap();
+            created_tx.send("launcher").unwrap();
             release_rx.recv().unwrap();
-            let _app2 = mint(&mut c, "app-2", "app").unwrap();
-            minted_tx.send("app2").unwrap();
+            let _app2 = create_client(&mut c, "app-2", "app").unwrap();
+            created_tx.send("app2").unwrap();
             release_rx.recv().unwrap();
         });
         let wait_for = |rig: &mut Rig, want: &str| {
             let got = loop {
                 rig.pump();
-                if let Ok(got) = minted_rx.try_recv() {
+                if let Ok(got) = created_rx.try_recv() {
                     break got;
                 }
                 thread::sleep(Duration::from_millis(2));

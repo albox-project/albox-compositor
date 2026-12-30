@@ -31,7 +31,7 @@ const F_SETFL: i32 = 4;
 const O_NONBLOCK: i32 = 2048;
 
 pub fn run(config: Config) {
-    // Managed mode has no public socket: every client is minted over the IPC broker bus.
+    // Managed mode has no public socket: every client is created over the IPC broker bus.
     let mut control = Control::start(&config.control).unwrap_or_else(|error| {
         eprintln!("CONTROL_BIND_FATAL {error}");
         std::process::exit(1);
