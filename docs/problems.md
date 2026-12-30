@@ -17,7 +17,6 @@ the GPU at 432 MHz.
 - [A launcher with two windows can lose the keys](#a-launcher-with-two-windows-can-lose-the-keys)
 - [A key held during a focus change shows up in the next client](#a-key-held-during-a-focus-change-shows-up-in-the-next-client)
 - [Only a few keys reach apps](#only-a-few-keys-reach-apps)
-- [The normal build and tests skip the board code](#the-normal-build-and-tests-skip-the-board-code)
 - [The kiosk tests fail together without `XDG_RUNTIME_DIR`](#the-kiosk-tests-fail-together-without-xdg_runtime_dir)
 - [The board smoke test cannot pass](#the-board-smoke-test-cannot-pass)
 
@@ -519,20 +518,21 @@ Copy this block to the end of the matching area:
 - **Symptom:** `cargo test` and CI pass although `drm.rs` or `udev.rs` does not
   compile.
 - **Cause:** this code needs the `drm` feature, which is off by default. It needs C
-  libraries that CI does not have.
-- **Solution:** run `cargo check --features drm` against the board's sysroot, or
-  build the Yocto recipe. Keep logic that needs tests in
-  `albox-compositor-core`. See [ci.md](ci.md). For a check-only pass without a
-  sysroot, create a stub `libseat.pc` and pass it via `PKG_CONFIG_PATH`.
-- **Status:** open.
+  libraries that CI did not install.
+- **Solution:** CI now installs the `-dev` libraries on `ubuntu-24.04` and
+  clippy-checks `--no-default-features --features drm` for `albox-compositor`
+  and `albox-compositor-core`. `cargo test` still runs default features only.
+  Keep logic that needs tests in `albox-compositor-core`. See [ci.md](ci.md).
+- **Status:** solved.
+- **Proof:** `cargo +1.98.1 clippy -p albox-compositor -p albox-compositor-core --no-default-features --features drm --all-targets --locked -- -D warnings` in CI.
 
 ### The first CI runs failed
 
 - **Symptom:** clippy failed, and then the build could not find `xkbcommon`.
-- **Cause:** CI uses the newest stable Rust, and its clippy reported
+- **Cause:** CI used the newest stable Rust at the time, and its clippy reported
   `drain_collect`. The CI machine also had no `libxkbcommon-dev`.
-- **Solution:** fix the code (4fd32fc) and install the package (9b57675). A new
-  Rust release can bring new clippy errors again.
+- **Solution:** fix the code (4fd32fc) and install the package (9b57675). CI now
+  pins Rust `1.98.1`, so new clippy errors arrive only when the pin is bumped.
 - **Status:** solved.
 - **Proof:** CI passes on 9b57675.
 
@@ -550,10 +550,11 @@ Copy this block to the end of the matching area:
 ### CI fails with "items after a test module"
 
 - **Symptom:** CI fails at the clippy step, although the code did not change.
-- **Cause:** CI uses the newest stable Rust. Clippy in Rust 1.101 rejects a test
-  module that is not at the end of its file, and `flip_tests` was in the middle
-  of `state.rs`.
+- **Cause:** CI used the newest stable Rust at the time. Clippy in Rust 1.101
+  rejects a test module that is not at the end of its file, and `flip_tests` was
+  in the middle of `state.rs`.
 - **Solution:** move `flip_tests` to the end of the file. Keep test modules last.
+  CI now pins Rust `1.98.1`.
 - **Status:** solved.
 - **Proof:** the three CI commands pass with Rust 1.101.
 

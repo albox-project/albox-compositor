@@ -9,6 +9,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.98.1"
 
 jobs:
   check:
@@ -16,12 +17,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4.2.2
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
-      - name: Install stable Rust with rustfmt and clippy
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev pkg-config libseat-dev libinput-dev libudev-dev libdrm-dev libgbm-dev libegl-dev
+      - name: Install pinned Rust with rustfmt and clippy
         run: |
-          rustup toolchain install stable --profile minimal -c rustfmt,clippy
-          rustup default stable
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal -c rustfmt,clippy
+          rustup default "$RUST_TOOLCHAIN"
       - uses: Swatinem/rust-cache@v2.7.5
-      - run: cargo fmt --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo +1.98.1 fmt --check
+      - run: cargo +1.98.1 clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo +1.98.1 clippy -p albox-compositor -p albox-compositor-core --no-default-features --features drm --all-targets --locked -- -D warnings
+      - run: cargo +1.98.1 test --workspace --locked
