@@ -1,20 +1,20 @@
 # CI
 
-`.github/workflows/ci.yml` runs on every push and pull request, on stable Rust
+`.github/workflows/ci.yml` runs on every push and pull request, on Rust `1.98.1`
 with the cargo cache:
 
-1. `cargo fmt --check`
-2. `cargo clippy --workspace --all-targets --locked -- -D warnings`
-3. `cargo test --workspace --locked` (default features only)
+1. `cargo +1.98.1 fmt --check`
+2. `cargo +1.98.1 clippy --workspace --all-targets --locked -- -D warnings`
+3. `cargo +1.98.1 clippy -p albox-compositor -p albox-compositor-core --no-default-features --features drm --all-targets --locked -- -D warnings`
+4. `cargo +1.98.1 test --workspace --locked` (default features only)
 
-Run the same three commands locally before pushing.
+Run the same four commands locally before pushing.
 
 ## Not in CI
 
-The board feature set (DRM, gbm, EGL, udev, libinput, libseat) is **not** built
-in CI. It needs the target C libraries, which no pinned container here
-provides; the Yocto sysroot builds it. The `host` (winit) feature is not built
-either. CI therefore proves the default-feature code only.
+The `drm` feature is clippy-checked in CI, so `drm.rs` and `udev.rs` compile
+errors are caught, but `drm` tests are **not** executed. The `host` (winit)
+feature is not built in CI.
 
 ## Dependency fetch
 
